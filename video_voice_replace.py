@@ -710,7 +710,8 @@ def main():
                    help='降噪类型（需要人声分离）。默认：aggressive')
     p.add_argument('--asr-reselect', action=argparse.BooleanOptionalAction, default=True,
                    help='在所有段 TTS 合成完成后执行 ASR 候选重选：用更大 ASR 模型批量识别候选音频，'
-                        '回听读全的候选优先（拦截 TTS 丢读漏字），按文本+音色+清晰度重新选优。'
+                        '回听比对结果（判定 FAIL / 召回率不足）只扣分不淘汰，'
+                        '与文本+音色+音质综合排序（幻觉嫌疑候选先降位）。'
                         '默认开启；传 --no-asr-reselect 关闭。')
     p.add_argument('--final-lufs', type=float, default=FINAL_AUDIO_LUFS,
                    help=f'最终音频 final.mp3 的整体响度目标，单位 LUFS'

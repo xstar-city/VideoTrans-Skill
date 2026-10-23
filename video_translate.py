@@ -551,7 +551,8 @@ def main():
                    help=f'收集阶段凑满目标：质量筛选后的存活候选条数（1-10），越大阶段 3 ASR 选优范围越广。默认: {TTS_AWARE_MIN_CANDIDATE_COUNT}')
     p.add_argument('--asr-reselect', action=argparse.BooleanOptionalAction, default=True,
                    help='在所有段翻译完成后执行 ASR 候选重选：用更大 ASR 模型批量识别候选音频，'
-                        '回听读全的候选优先（拦截 TTS 丢读漏字），按文本+音色+清晰度重新选优。'
+                        '回听比对结果（判定 FAIL / 召回率不足）只扣分不淘汰，'
+                        '与文本+音色+音质综合排序（幻觉嫌疑候选先降位）。'
                         '默认开启；传 --no-asr-reselect 关闭。')
     p.add_argument('--final-lufs', type=float, default=FINAL_AUDIO_LUFS,
                    help=f'最终音频 final.mp3 的整体响度目标，单位 LUFS'
