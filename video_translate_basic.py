@@ -9,8 +9,8 @@
 视频画面/背景音轨保持原样，不做任何伸缩。
 
 使用方式：
-    python video_translate_basic.py "video.mp4" -t en --server <IP>
-    python video_translate_basic.py "a.mp4" "b.mp4" -t en ja --server <IP>
+    python video_translate_basic.py "video.mp4" -t en
+    python video_translate_basic.py "a.mp4" "b.mp4" -t en ja
 
 与 video_translate.py 的区别仅在于默认参数（basic ASR、无 diarization、无非语言检测），
 所有完整参数仍可通过命令行覆盖。
@@ -26,7 +26,7 @@ from pathlib import Path
 from Common.asr_languages import ALL_ASR_LANGUAGE_CODES
 from Common.tts_languages import ALL_TTS_LANGUAGE_CODES
 from Common.config import FINAL_AUDIO_LUFS
-from remote_client import resolve_server_arg
+from remote_client import resolve_server
 from video_translate import DEFAULT_MODELS, process_video_pipeline
 
 
@@ -47,12 +47,10 @@ def main():
     p.add_argument('--extract-residual-noise', action=argparse.BooleanOptionalAction, default=False,
                    help='提取 ASR 未识别区间的背景噪音片段（写字、摩擦、开门等），在最终混音时叠加到背景音轨道。'
                         '需要启用人声分离。默认关闭；传 --extract-residual-noise 开启。')
-    server_group = p.add_mutually_exclusive_group()
-    server_group.add_argument("--server", default="localhost",
-                              help="服务端地址（直连模式），支持 IP、域名或完整 URL。默认：localhost")
-    server_group.add_argument("--scheduler", default=None,
-                              help="调度器地址（IP/域名/URL），指定后由调度器自动分配空闲服务端。"
-                                   "与 --server 互斥。")
+    # 连接目标：--local 直连本机服务端（调试用）；默认走云端调度器自动分配
+    p.add_argument("--local", action="store_true",
+                   help="连接本机服务端 http://localhost:8000（调试用）；"
+                        "不指定则走云端调度器自动分配空闲节点")
     # ── 可覆盖的预置参数 ──
     p.add_argument("--denoise", choices=["none", "normal", "aggressive"], default="aggressive", help="音频降噪类型，默认：aggressive")
     p.add_argument('--final-lufs', type=float, default=FINAL_AUDIO_LUFS,
@@ -101,9 +99,9 @@ def main():
         print('请将每个视频移到独立的子目录中，避免翻译中间文件互相覆盖。')
         sys.exit(1)
 
-    # 解析服务端地址：--scheduler 由调度器分配空闲节点，--server 直连（老模式）
+    # 解析服务端地址：--local 直连本机（调试用），默认走云端调度器自动分配
     try:
-        server_url = resolve_server_arg(args.server, scheduler=args.scheduler)
+        server_url = resolve_server(local=args.local)
     except (ConnectionError, RuntimeError) as e:
         print(f"[错误] {e}")
         sys.exit(1)

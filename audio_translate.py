@@ -4,7 +4,7 @@
 将音频文件上传到服务端远程执行翻译流水线，实时查看步骤进度，增量下载翻译结果到本地。
 
 用法：
-    python audio_translate.py input.mp3 -t en --server <ServerIP>
+    python audio_translate.py input.mp3 -t en
 
 断点续跑（task_id 机制）：
     客户端与服务端为一对一模式：一个 task_id 对应一个固定的工作目录。
@@ -41,7 +41,7 @@ from Common.config import (
 )
 
 
-from remote_client import RemoteScriptClient, resolve_server_arg
+from remote_client import RemoteScriptClient, normalize_server_url, resolve_server
 
 from edit_rerun import preprocess_edit_rerun
 
@@ -757,7 +757,7 @@ def main():
     p.add_argument('--tts-speech-rate-preference', type=_speech_rate_preference_arg,
                    default=None,
                    help='TTS 语速偏好：auto=自动（默认，按语言对语速特性自动定值，'
-                        '目标语言更啰嗦自动放慢、更简洁自动加快，调整幅度 ±20% 以内）；'
+                        '目标语言更啰嗦自动放慢、更简洁自动加快，调整幅度 ±20%% 以内）；'
                         '填数字则严格执行：1.0=与原声等速，<1 偏慢、>1 偏快，合法区间 [0.5, 2.0]')
     p.add_argument('--tts-aware-min-candidate-count', type=int, default=TTS_AWARE_MIN_CANDIDATE_COUNT,
                    help=f'收集阶段凑满目标：哑火/质量筛选后的存活候选条数（1-10），越大阶段 3 ASR 选优范围越广。默认: {TTS_AWARE_MIN_CANDIDATE_COUNT}')
@@ -779,12 +779,15 @@ def main():
                    help='不自动归档任务到 US3。由调用方（如 video_translate.py）在后续步骤完成后手动归档。'
                         '独立使用 audio_translate.py 时无需指定此参数，默认在同步校验完成后归档。')
 
-    server_group = p.add_mutually_exclusive_group()
-    server_group.add_argument('--server', default='localhost',
-                              help='服务端地址（直连模式），支持 IP、域名或完整 URL。默认: localhost')
-    server_group.add_argument('--scheduler', default=None,
-                              help='调度器地址（IP/域名/URL），指定后由调度器自动分配空闲服务端。'
-                                   '与 --server 互斥。')
+    # 连接目标：--local 直连本机服务端（调试用）；默认走云端调度器自动分配
+    p.add_argument('--local', action='store_true',
+                   help='连接本机服务端 http://localhost:8000（调试用）；'
+                        '不指定则走云端调度器自动分配空闲节点')
+    # 内部参数：仅供 video_translate.py 传入已解析好的服务端 URL（多视频/视觉
+    # diarization 模式下与主入口共用同一个已分配节点）；不在 --help 中展示。
+    # 命名避开 --server 前缀：allow_abbrev 会把老用户的 --server 静默前缀
+    # 匹配成直连、绕过调度器；现在敲 --server 直接报 unrecognized arguments
+    p.add_argument('--pipeline-server-url', default=None, help=argparse.SUPPRESS)
     p.add_argument('--new-task', action='store_true', help='忽略本地保存的 task_id，强制创建新任务。')
     p.add_argument('--edit-rerun', action='store_true',
                    help='编辑重跑模式：检测本地编辑（改ASR/改翻译/替换合成音频/删语种/删mp3/删txt），'
@@ -814,9 +817,13 @@ def main():
     # 解析 --task-id-dir：批量模式下 .vt_task_id 的统一存放目录
     task_id_dir = Path(args.task_id_dir) if args.task_id_dir else None
 
-    # 解析服务端地址：--scheduler 由调度器分配空闲节点，--server 直连（老模式）
+    # 解析服务端地址：--pipeline-server-url 为 video_translate 内部管道传入的
+    # 已解析 URL（直连）；否则 --local 直连本机（调试用），默认走云端调度器自动分配
     try:
-        server_url = resolve_server_arg(args.server, scheduler=args.scheduler)
+        if args.pipeline_server_url:
+            server_url = normalize_server_url(args.pipeline_server_url)
+        else:
+            server_url = resolve_server(local=args.local)
     except (ConnectionError, RuntimeError) as e:
         _log(f"[错误] {e}")
         sys.exit(1)

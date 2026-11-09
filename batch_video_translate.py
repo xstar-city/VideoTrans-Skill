@@ -26,8 +26,8 @@
     - Common/ 下的共享模块
 
 示例：
-    python batch_video_translate.py "E:\\短剧\\《逐玉》" -t en --server <ServerIP>
-    python batch_video_translate.py "D:\\videos" -t en ja --scheduler <SchedulerIP> -v
+    python batch_video_translate.py "E:\\短剧\\《逐玉》" -t en
+    python batch_video_translate.py "D:\\videos" -t en ja -v
 """
 
 from __future__ import annotations
@@ -50,7 +50,7 @@ from Common.language_map import normalize_target_language_codes
 from Common.tts_languages import ALL_TTS_LANGUAGE_CODES
 from Common.video_utils import get_video_duration
 from video_translate import DEFAULT_MODELS, _speech_rate_preference_arg
-from remote_client import resolve_server_arg
+from remote_client import resolve_server
 
 
 # ============================================================
@@ -313,7 +313,7 @@ def main():
     p.add_argument('--tts-speech-rate-preference', type=_speech_rate_preference_arg,
                    default=None,
                    help='TTS 语速偏好：auto=自动（默认，按语言对语速特性自动定值，'
-                        '目标语言更啰嗦自动放慢、更简洁自动加快，调整幅度 ±20% 以内）；'
+                        '目标语言更啰嗦自动放慢、更简洁自动加快，调整幅度 ±20%% 以内）；'
                         '填数字则严格执行：1.0=与原声等速，<1 偏慢、>1 偏快，合法区间 [0.5, 2.0]')
     p.add_argument('--tts-aware-min-candidate-count', type=int, default=TTS_AWARE_MIN_CANDIDATE_COUNT,
                    help=f'收集阶段凑满目标：哑火/质量筛选后的存活候选条数（1-10），越大阶段 3 ASR 选优范围越广。默认: {TTS_AWARE_MIN_CANDIDATE_COUNT}')
@@ -328,12 +328,10 @@ def main():
                         f'控制视频合成后的最终音量：服务端在最终混音后把整条音频归一化到此响度。'
                         f'默认 {FINAL_AUDIO_LUFS}（广播电视标准响度）；要更响可调到 -18，要更轻可调到 -30。')
 
-    server_group = p.add_mutually_exclusive_group()
-    server_group.add_argument('--server', default='localhost',
-                              help='服务端地址（直连模式），支持 IP、域名或完整 URL。默认: localhost')
-    server_group.add_argument('--scheduler', default=None,
-                              help='调度器地址（IP/域名/URL），指定后由调度器自动分配空闲服务端。'
-                                   '与 --server 互斥。')
+    # 连接目标：--local 直连本机服务端（调试用）；默认走云端调度器自动分配
+    p.add_argument('--local', action='store_true',
+                   help='连接本机服务端 http://localhost:8000（调试用）；'
+                        '不指定则走云端调度器自动分配空闲节点')
     p.add_argument('--edit-rerun', '-e', action='store_true',
                    help='编辑重跑模式：检测本地编辑（改ASR/改翻译/替换合成音频/删语种/删mp3/删txt），'
                         '上传修改的文件并删除服务端对应的下游产物，服务端跳过ASR直接从翻译开始。'
@@ -359,9 +357,9 @@ def main():
         _log(f"[错误] 目录不存在: {root_dir}")
         sys.exit(1)
 
-    # 解析服务端地址
+    # 解析服务端地址：--local 直连本机（调试用），默认走云端调度器自动分配
     try:
-        server_url = resolve_server_arg(args.server, scheduler=args.scheduler)
+        server_url = resolve_server(local=args.local)
     except (ConnectionError, RuntimeError) as e:
         _log(f"[错误] {e}")
         sys.exit(1)

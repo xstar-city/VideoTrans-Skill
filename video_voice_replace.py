@@ -12,12 +12,12 @@
       └── Step 5: mux_audio_into_video()        # 本地 ffmpeg 替换视频音轨
 
 用法：
-    python video_voice_replace.py "video.mp4" --ref ref_audio.wav --server <ServerIP>
-    python video_voice_replace.py "video.mp4" --ref ref_audio.wav -s zh --server <IP>
-    python video_voice_replace.py "a.mp4" "b.mp4" --ref ref.wav --server <IP>
+    python video_voice_replace.py "video.mp4" --ref ref_audio.wav
+    python video_voice_replace.py "video.mp4" --ref ref_audio.wav -s zh
+    python video_voice_replace.py "a.mp4" "b.mp4" --ref ref.wav
 
     # 编辑重跑：修改 ASR 文本或删除合成音频后，加 --edit-rerun 重跑
-    python video_voice_replace.py "video.mp4" --ref ref_audio.wav --server <IP> --edit-rerun
+    python video_voice_replace.py "video.mp4" --ref ref_audio.wav --edit-rerun
 
 断点续跑（task_id 机制）：
     与 audio_translate.py 一致，首次运行会在视频目录生成 .vt_task_id 文件，
@@ -60,7 +60,7 @@ from Common.video_utils import (
     extract_audio_ffmpeg,
     mux_audio_into_video,
 )
-from remote_client import RemoteScriptClient, resolve_server_arg
+from remote_client import RemoteScriptClient, resolve_server
 
 # 复用 audio_translate.py 的 task_id 管理和文件同步逻辑
 from audio_translate import (
@@ -718,12 +718,10 @@ def main():
                         f'（EBU R128 / ATSC A/85 广播电视响度标准，数值越接近 0 越响）。'
                         f'控制视频合成后的最终音量：服务端在最终混音后把整条音频归一化到此响度。'
                         f'默认 {FINAL_AUDIO_LUFS}（广播电视标准响度）；要更响可调到 -18，要更轻可调到 -30。')
-    server_group = p.add_mutually_exclusive_group()
-    server_group.add_argument('--server', default='localhost',
-                              help='服务端地址（直连模式），支持 IP、域名或完整 URL。默认: localhost')
-    server_group.add_argument('--scheduler', default=None,
-                              help='调度器地址（IP/域名/URL），指定后由调度器自动分配空闲服务端。'
-                                   '与 --server 互斥。')
+    # 连接目标：--local 直连本机服务端（调试用）；默认走云端调度器自动分配
+    p.add_argument('--local', action='store_true',
+                   help='连接本机服务端 http://localhost:8000（调试用）；'
+                        '不指定则走云端调度器自动分配空闲节点')
     p.add_argument('--new-task', action='store_true', help='忽略本地保存的 task_id，强制创建新任务。')
     p.add_argument('--edit-rerun', action='store_true',
                    help='编辑重跑模式：检测本地对 segments/ 的编辑（改 ASR 文本、删合成音频 mp3），'
@@ -759,9 +757,9 @@ def main():
         print('请将每个文件移到独立的子目录中，避免中间文件互相覆盖。')
         sys.exit(1)
 
-    # 解析服务端地址：--scheduler 由调度器分配空闲节点，--server 直连（老模式）
+    # 解析服务端地址：--local 直连本机（调试用），默认走云端调度器自动分配
     try:
-        server_url = resolve_server_arg(args.server, scheduler=args.scheduler)
+        server_url = resolve_server(local=args.local)
     except (ConnectionError, RuntimeError) as e:
         _log(f"[错误] {e}")
         sys.exit(1)

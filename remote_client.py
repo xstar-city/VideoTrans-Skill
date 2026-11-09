@@ -17,12 +17,29 @@
     client.download(task_id, "output/final.wav", "final.wav")
 """
 
+import os
 import time
 from pathlib import Path
 from typing import Optional
 from urllib.parse import urlparse
 
 import requests
+
+
+# 云端调度器默认地址：默认分配通道（拍板默认）；环境变量 VT_SCHEDULER_URL
+# 可把客户端指到测试调度器
+DEFAULT_SCHEDULER_URL = os.environ.get("VT_SCHEDULER_URL", "https://scheduler.xstar.city")
+# 调试用本地服务端（--local 直连，不经调度器）
+DEFAULT_LOCAL_SERVER = "http://localhost:8000"
+# 调度器共享令牌（与调度器/worker 端 SCHEDULER_TOKEN 同值）；
+# 客户端可用环境变量 VT_SCHEDULER_TOKEN 覆盖（云端令牌轮换时使用）
+DEFAULT_SCHEDULER_TOKEN = os.environ.get(
+    "VT_SCHEDULER_TOKEN", "be0bf9f650dbb1e32388ab40dcc0018cc98df36adae9b894")
+
+# 排队轮询间隔（秒）：调度器全忙进入排队后的自动重询节奏
+_QUEUE_RETRY_SECONDS = 5.0
+# 连接调度器连续失败上限：排队途中网络抖动不终止等待，连续超过此次数才判定调度器不可达
+_MAX_SCHEDULER_CONNECT_FAILURES = 3
 
 
 def normalize_server_url(server: str, port: int = 8000) -> str:
@@ -33,7 +50,8 @@ def normalize_server_url(server: str, port: int = 8000) -> str:
       - "my-server"            → "http://my-server:8000"
       - "http://1.2.3.4/"      → "http://1.2.3.4:8000"
       - "http://1.2.3.4:9000/" → "http://1.2.3.4:9000"
-      - "https://example.com"  → "https://example.com:8000"
+      - "https://example.com"  → "https://example.com"（https 默认 443，不追加端口）
+      - "https://example.com:8443/" → "https://example.com:8443"
     """
     if server.startswith("http://") or server.startswith("https://"):
         parsed = urlparse(server)
@@ -42,71 +60,132 @@ def normalize_server_url(server: str, port: int = 8000) -> str:
             # URL 解析失败，回退为原样返回
             return server
         parsed_port = parsed.port
-        final_port = parsed_port if parsed_port else port
-        return f"{parsed.scheme}://{host}:{final_port}"
+        if parsed_port:
+            return f"{parsed.scheme}://{host}:{parsed_port}"
+        if parsed.scheme == "https":
+            # https 裸域名走默认 443 端口，不追加本地服务默认端口（:8000 连不上）
+            return f"https://{host}"
+        return f"http://{host}:{port}"
     return f"http://{server}:{port}"
 
 
-def resolve_via_scheduler(scheduler: str, port: int = 8000, timeout: float = 15.0) -> str:
+def resolve_via_scheduler(scheduler: str, port: int = 8000, timeout: float = 15.0,
+                          token: Optional[str] = None,
+                          retry_seconds: float = _QUEUE_RETRY_SECONDS) -> str:
     """向调度器请求分配一个空闲服务端节点，返回该节点 URL。
 
+    全忙时进入排队：首次拿到排队票据（ticket）后，每次请求携带
+    X-Queue-Ticket 头，每 retry_seconds 秒自动重询，直到分到节点（无限等）；
+    Ctrl+C 随时退出排队。排队途中网络抖动只警告并继续重试，
+    连续 _MAX_SCHEDULER_CONNECT_FAILURES 次连不上才判定调度器不可达。
+
     参数:
-        scheduler: 调度器地址，支持 IP、域名或完整 URL（同 normalize_server_url）
+        scheduler: 调度器地址，支持 IP、域名或完整 URL（同 normalize_server_url；
+                   https 默认 443 不追加端口）
         port: 调度器默认端口（当地址未显式带端口时使用）
-        timeout: 请求超时（秒）
+        timeout: 单次请求超时（秒）
+        token: 调度器共享令牌，随请求头 X-Scheduler-Token 携带；
+               默认取 DEFAULT_SCHEDULER_TOKEN（环境变量 VT_SCHEDULER_TOKEN 可覆盖）
+        retry_seconds: 排队重询间隔（秒）
 
     返回:
         分配到的服务端节点 URL，如 "http://1.2.3.4:8000"
 
     异常:
-        ConnectionError: 调度器不可达
-        RuntimeError: 调度器无空闲节点（全忙）或其他分配错误
+        ConnectionError: 调度器连续多次不可达
+        RuntimeError: 暂无在线节点 / 旧版调度器全忙（无排队票据）等分配错误
+        KeyboardInterrupt: 排队等待中被 Ctrl+C 打断（打印提示后原样上抛）
     """
     scheduler_url = normalize_server_url(scheduler, port=port)
+    if token is None:
+        token = DEFAULT_SCHEDULER_TOKEN
+    queue_ticket: Optional[str] = None
+    last_position: Optional[int] = None
+    consecutive_failures = 0
+
     try:
-        resp = requests.get(f"{scheduler_url}/allocate", timeout=timeout)
-    except requests.exceptions.ConnectionError as e:
-        raise ConnectionError(
-            f"无法连接调度器: {scheduler_url}\n"
-            f"  请确认调度器已启动且端口正确。\n"
-            f"  原始错误: {e}"
-        )
-    except requests.exceptions.Timeout:
-        raise ConnectionError(f"连接调度器超时 ({timeout}s): {scheduler_url}")
+        while True:
+            headers = {}
+            if token:
+                headers["X-Scheduler-Token"] = token
+            if queue_ticket:
+                headers["X-Queue-Ticket"] = queue_ticket
+            try:
+                resp = requests.get(f"{scheduler_url}/allocate",
+                                    headers=headers, timeout=timeout)
+            except (requests.exceptions.ConnectionError,
+                    requests.exceptions.Timeout) as e:
+                consecutive_failures += 1
+                if consecutive_failures >= _MAX_SCHEDULER_CONNECT_FAILURES:
+                    raise ConnectionError(
+                        f"无法连接调度器: {scheduler_url}"
+                        f"（已连续重试 {consecutive_failures} 次）\n"
+                        f"  请确认调度器已启动且地址正确。\n"
+                        f"  原始错误: {e}"
+                    )
+                print(f"连接调度器失败，{retry_seconds:.0f} 秒后重试"
+                      f"（第 {consecutive_failures} 次）")
+                time.sleep(retry_seconds)
+                continue
 
-    if resp.status_code == 200:
-        worker_url = resp.json()["server_url"]
-        print(f"已通过调度器 {scheduler_url} 分配空闲服务端: {worker_url}")
-        return worker_url
+            consecutive_failures = 0
 
-    # 503 = 全部忙碌 / 暂无注册节点；从 detail 中提取可读信息
-    message = None
-    try:
-        detail = resp.json().get("detail")
-        if isinstance(detail, dict):
-            message = detail.get("message")
-        elif isinstance(detail, str):
-            message = detail
-    except ValueError:
-        pass
-    if not message:
-        message = f"调度器分配失败 (HTTP {resp.status_code}): {scheduler_url}"
-    raise RuntimeError(message)
+            if resp.status_code == 200:
+                worker_url = resp.json()["server_url"]
+                print(f"已通过调度器 {scheduler_url} 分配空闲服务端: {worker_url}")
+                return worker_url
+
+            # 503 等：从 detail 中区分排队（queued=true，持票继续等）与硬错误
+            detail = None
+            try:
+                detail = resp.json().get("detail")
+            except ValueError:
+                detail = None
+
+            if isinstance(detail, dict) and detail.get("queued"):
+                queue_ticket = detail.get("ticket", queue_ticket)
+                position = detail.get("position")
+                waiting = detail.get("waiting")
+                if position != last_position:
+                    if last_position is None:
+                        print(f"所有服务端都在忙碌中，已进入排队"
+                              f"（第 {position} 位 / 共 {waiting} 个等待）。"
+                              f"每 {retry_seconds:.0f} 秒自动重试，Ctrl+C 退出")
+                    else:
+                        print(f"排队位次变化: 第 {position} 位 / 共 {waiting} 个等待")
+                    last_position = position
+                time.sleep(retry_seconds)
+                continue
+
+            # 无 queued 字段：暂无在线节点 / 旧版调度器全忙 / 其他错误，维持原报错文案
+            message = None
+            if isinstance(detail, dict):
+                message = detail.get("message")
+            elif isinstance(detail, str):
+                message = detail
+            if not message:
+                message = f"调度器分配失败 (HTTP {resp.status_code}): {scheduler_url}"
+            raise RuntimeError(message)
+    except KeyboardInterrupt:
+        print("已退出排队")
+        raise
 
 
-def resolve_server_arg(server: str, scheduler: Optional[str] = None) -> str:
-    """根据 --server / --scheduler 命令行参数解析最终服务端 URL。
+def resolve_server(local: bool = False) -> str:
+    """解析最终服务端 URL（客户端连接目标唯一入口）。
 
-    - scheduler 非空：向调度器请求分配空闲节点（新模式）
-    - 否则：直连 --server 指定的地址（老模式，行为不变）
+    - local=True：直连本机服务端 DEFAULT_LOCAL_SERVER（调试用，不经调度器）
+    - 默认：走云端调度器（DEFAULT_SCHEDULER_URL，环境变量 VT_SCHEDULER_URL
+      可覆盖）自动分配空闲节点，全忙时排队等待直至分到
 
     异常:
-        ConnectionError: 调度器不可达
-        RuntimeError: 调度器无空闲节点
+        ConnectionError: 调度器连续多次不可达
+        RuntimeError: 暂无在线节点等分配错误
     """
-    if scheduler:
-        return resolve_via_scheduler(scheduler)
-    return normalize_server_url(server)
+    if local:
+        print(f"使用本地服务端: {DEFAULT_LOCAL_SERVER}")
+        return DEFAULT_LOCAL_SERVER
+    return resolve_via_scheduler(DEFAULT_SCHEDULER_URL)
 
 
 class RemoteScriptClient:
