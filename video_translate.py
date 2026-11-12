@@ -9,7 +9,8 @@
       ├── Step 1: extract_audio_ffmpeg()         # 本地 ffmpeg
       ├── Step 2: audio_translate.main()         # 直接调用（同进程，非 subprocess；
       │           经 resolve_server 解析服务端地址，云端调度器/--local 均在此解析）
-      └── Step 3: mux_audio_into_video()         # 本地 ffmpeg（视频画面不做任何伸缩）
+      ├── Step 3: mux_audio_into_video()         # 本地 ffmpeg（视频画面不做任何伸缩）
+      └── Step 4: lipsync（可选）—— 上传成片 → 远程口型对齐 → 下载 _lipsync 成片
 
 依赖：
     - ffmpeg / ffprobe 在 PATH 中可用
@@ -67,6 +68,162 @@ def _format_duration(seconds: float) -> str:
     hours, remainder = divmod(total_seconds, 3600)
     minutes, secs = divmod(remainder, 60)
     return f"{hours:02d}:{minutes:02d}:{secs:02d}"
+
+
+def build_lipsync_output_path(out_video: Path) -> Path:
+    """构建口型对齐成片路径：在翻译成片 stem 后追加 `_lipsync`。
+
+    例如：1_translated_en.mp4 -> 1_translated_en_lipsync.mp4。
+    批量扫描无需新增排除标记——stem 已含 `_translated_`
+    （Common.config.PIPELINE_DERIVED_STEM_MARKERS 覆盖）。
+    """
+    return out_video.with_name(out_video.stem + "_lipsync" + out_video.suffix)
+
+
+def _download_lipsync_report(client, task_id: str, remote_report: str,
+                             lipsync_path: Path) -> Path | None:
+    """尽力下载质量报告；失败仅告警并返回 None（不影响口型成片与失败归类）。
+
+    成功与失败分支都调用：TBDub 判「无合格说话区间」等情形只有报告里的拒因，
+    调 --lipsync-speak-thresh 时需要对照。
+    """
+    try:
+        report_path = lipsync_path.with_name(lipsync_path.stem + ".report.md")
+        client.download(task_id, remote_report, local_path=report_path)
+        print(f"  质量报告已保存: {report_path.name}")
+        return report_path
+    except Exception as e:
+        print(f"  [警告] 质量报告下载失败（不影响口型成片）: {e}")
+        return None
+
+
+def _run_lipsync_stage(
+    video_data: dict[Path, dict],
+    skipped_videos: list[Path],
+    target_codes: list[str],
+    server_url: str,
+    task_id_dir: Path | None = None,
+    lipsync_speak_thresh: float | None = None,
+    keep_server_files: bool = False,
+) -> None:
+    """Step 4：逐视频逐语言上传成片做远程口型对齐，下载 `_lipsync` 成片与报告。
+
+    失败一律「警告并继续」（单个视频/语言失败不影响其余，也不向上抛），
+    已合成的翻译成片照常交付；结束时打印成功/跳过/失败汇总。
+    Ctrl+C 例外：通知服务端取消后原样上抛（由外层统一走 130 退出链路），
+    否则会在节点上留下占 GPU 的孤儿任务（300s 视频最长约 50 分钟）。
+    """
+    from audio_translate import _compute_dest_dir, _load_task_id
+    from remote_client import RemoteScriptClient
+
+    all_entries = list(video_data.items()) + [
+        (v, {"upload": v.with_suffix(".mp3")}) for v in skipped_videos
+    ]
+
+    client = RemoteScriptClient(server_url)
+    succeeded: list[str] = []
+    failures: list[tuple[str, str]] = []
+    skipped = 0
+
+    for video_path, _data in all_entries:
+        task_id = _load_task_id(video_path, task_id_dir=task_id_dir)
+        if not task_id:
+            print(f"[警告] 未找到 task_id，跳过口型对齐: {video_path.name}")
+            skipped += 1
+            continue
+        dest_dir = _compute_dest_dir(video_path)
+
+        for code in target_codes:
+            out_video = build_translated_output_path(video_path, video_path, code)
+            label = f"{out_video.name}"
+            if not out_video.exists():
+                skipped += 1
+                continue
+
+            lipsync_path = build_lipsync_output_path(out_video)
+            if lipsync_path.exists() and \
+                    lipsync_path.stat().st_mtime > out_video.stat().st_mtime:
+                print(f"口型成片已存在且新于翻译成片，跳过: {lipsync_path.name}")
+                skipped += 1
+                continue
+
+            remote_out = f"{dest_dir}/{out_video.name}"
+            remote_lipsync = f"{dest_dir}/{lipsync_path.name}"
+            remote_report = f"{dest_dir}/{lipsync_path.stem}.report.md"
+
+            try:
+                print(f"上传成片做口型对齐: {label}...")
+                client.upload(out_video, task_id=task_id, dest_path=remote_out)
+
+                remote_args = [remote_out, remote_lipsync]
+                if lipsync_speak_thresh is not None:
+                    remote_args.extend(["--speak-thresh", str(lipsync_speak_thresh)])
+
+                print(f"远程口型对齐: {label}（约 10× 视频时长）...")
+                client.run("lipsync_stage.py", remote_args, task_id=task_id)
+
+                last_line = 0
+
+                def on_progress(status_info):
+                    """增量日志回调：照抄 audio_translate.py 的 stdout 打印口径。"""
+                    nonlocal last_line
+                    stdout = status_info.get("stdout", "")
+                    if stdout:
+                        print(stdout, end='', flush=True)
+                    last_line = status_info.get("total_lines", last_line)
+
+                try:
+                    final_status = client.wait(
+                        task_id, poll_interval=2.0, on_progress=on_progress,
+                    )
+                except KeyboardInterrupt:
+                    # 通知服务端取消（尽力），否则节点上留占 GPU 的孤儿任务
+                    print(f"\n中断信号收到，正在取消服务端口型任务 {task_id}...")
+                    try:
+                        client.cancel(task_id)
+                        print("  服务端任务已请求取消")
+                    except Exception as e:
+                        print(f"  [警告] 取消请求失败: {e}")
+                    print(f"  task_id={task_id} 已保存，重跑可恢复。")
+                    raise
+
+                return_code = final_status.get("return_code")
+                if final_status.get("status") != "done" or \
+                        (return_code is not None and return_code != 0):
+                    # 失败分支也尽力取报告：拒因只在报告里（如无合格说话区间）
+                    _download_lipsync_report(
+                        client, task_id, remote_report, lipsync_path)
+                    raise RuntimeError(
+                        f"口型对齐未成功（status={final_status.get('status')}, "
+                        f"return_code={return_code}）"
+                    )
+
+                client.download(task_id, remote_lipsync, local_path=lipsync_path)
+                print(f"  口型成片已保存: {lipsync_path}")
+                _download_lipsync_report(
+                    client, task_id, remote_report, lipsync_path)
+
+                succeeded.append(label)
+
+                # 归档瘦身：删除 workspace 里的上传成片与产物（含报告）；
+                # -k 调试模式（保留服务端文件）下不动，便于排查
+                if not keep_server_files:
+                    try:
+                        client.delete_files(
+                            task_id,
+                            [remote_out, remote_lipsync, remote_report],
+                        )
+                    except Exception as e:
+                        print(f"  [警告] 服务端临时文件删除失败: {e}")
+
+            except Exception as e:
+                print(f"[警告] 对口型失败 {video_path.name} ({code}): {e}，跳过并继续")
+                failures.append((f"{video_path.name} ({code})", str(e)))
+
+    print(f"--- 口型对齐汇总: 成功 {len(succeeded)} / 跳过 {skipped} / "
+          f"失败 {len(failures)} ---")
+    for name, reason in failures:
+        print(f"  失败: {name} —— {reason}")
 
 
 def _archive_task_after_pipeline(
@@ -141,6 +298,8 @@ def process_video_pipeline(
     task_id_dir: Path | None = None,
     asr_reselect: bool = True,
     final_lufs: float = FINAL_AUDIO_LUFS,
+    lipsync: bool = False,
+    lipsync_speak_thresh: float | None = None,
 ):
     """视频翻译主流程：提取音频 -> 远程翻译 -> 本地原视频画面 + 新音轨 mux。
 
@@ -482,13 +641,33 @@ def process_video_pipeline(
             except Exception as e:
                 print(f"[错误] 处理 {video_path.name} ({code}) 失败: {e}")
 
+    _log(f"Step 3 完成，耗时 {_format_duration(time.perf_counter() - step_start)}")
+
+    # ── Step 4: 口型对齐（可选）──────────────────────────────
+    # 必须早于 US3 归档：口型阶段要复用服务端任务目录（上传成片 / 下载产物），
+    # 归档会把服务端本地文件清掉。失败一律警告并继续，翻译成片照常交付；
+    # stop_after_translation 已在上方提前 return，不走本步。
+    if lipsync:
+        step_start = time.perf_counter()
+        _log("--- Step 4: 口型对齐（TBDub）---")
+        try:
+            _run_lipsync_stage(
+                video_data, skipped_videos, target_codes, server_url,
+                task_id_dir=task_id_dir,
+                lipsync_speak_thresh=lipsync_speak_thresh,
+                keep_server_files=keep_server_files,
+            )
+        except Exception as e:
+            # 兜底：阶段级异常也不中断已完成的翻译成片交付
+            print(f"[警告] 口型对齐阶段异常，已跳过: {e}")
+        _log(f"Step 4 完成，耗时 {_format_duration(time.perf_counter() - step_start)}")
+
     # 所有视频合并完成后，归档服务端任务到 US3
     if not keep_server_files:
         _archive_task_after_pipeline(video_data, server_url, task_id_dir=task_id_dir)
     else:
         _log("[调试模式] 保留服务端任务文件，跳过归档。")
 
-    _log(f"Step 3 完成，耗时 {_format_duration(time.perf_counter() - step_start)}")
     _log(f"流水线总耗时: {_format_duration(time.perf_counter() - pipeline_start)}")
 
 
@@ -562,6 +741,18 @@ def main():
                         f'（EBU R128 / ATSC A/85 广播电视响度标准，数值越接近 0 越响）。'
                         f'控制视频合成后的最终音量：服务端在最终混音后把整条音频归一化到此响度。'
                         f'默认 {FINAL_AUDIO_LUFS}（广播电视标准响度）；要更响可调到 -18，要更轻可调到 -30。')
+
+    p.add_argument('--lipsync', action='store_true',
+                   help='翻译成片后追加口型对齐（TBDub）：上传成片到节点远程重绘嘴部，'
+                        '下载 <原名>_lipsync 成片与质量报告。成本约 10× 视频时长（3090 实测），'
+                        '默认关闭。单条视频上限 300s（超出该视频跳过口型，翻译成片不受影响）；'
+                        '失败只警告并继续，已合成的翻译成片照常交付。')
+    p.add_argument('--lipsync-speak-thresh', type=float, default=None,
+                   help='口型对齐的「是否说话」逐帧判定 logit 阈值（TBDub mask_speak_thresh）。'
+                        '缺省不传、跟随 TBDub 服务端默认（当前 0.0）。'
+                        '调高（0.5~1.5）判「说话」更严、听者误对齐更少，'
+                        '但句首句尾轻声帧可能保留原片出现瞬态不同步；'
+                        '调低（-1.0 附近）口型跟得更满、听者误对齐回升。')
 
     # 连接目标：--local 直连本机服务端（调试用）；默认走云端调度器自动分配
     p.add_argument('--local', action='store_true',
@@ -644,6 +835,8 @@ def main():
             keep_server_files=args.keep_server_files,
             asr_reselect=args.asr_reselect,
             final_lufs=args.final_lufs,
+            lipsync=args.lipsync,
+            lipsync_speak_thresh=args.lipsync_speak_thresh,
         )
     except KeyboardInterrupt:
         print("\n\n用户取消，视频翻译流程已中断。")

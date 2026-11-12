@@ -60,6 +60,15 @@ def main():
                         f'默认 {FINAL_AUDIO_LUFS}（广播电视标准响度）；要更响可调到 -18，要更轻可调到 -30。')
     p.add_argument("--translation-models", default=",".join(DEFAULT_MODELS), help="翻译模型列表，以逗号分隔，按顺序依次尝试。同一模型可重复出现，重复=失败后用该模型再采样一次。默认使用与完整版相同的模型列表。")
     p.add_argument("--extra-translation-guideline", default=None, help="额外翻译指南文本文件路径")
+    p.add_argument('--lipsync', action='store_true',
+                   help='翻译成片后追加口型对齐（TBDub）：远程重绘嘴部，输出 <原名>_lipsync 成片与质量报告。'
+                        '成本约 10× 视频时长，默认关闭；单条视频上限 300s（超出跳过口型），'
+                        '失败只警告并继续，翻译成片照常交付。')
+    p.add_argument('--lipsync-speak-thresh', type=float, default=None,
+                   help='口型「是否说话」判定 logit 阈值（TBDub mask_speak_thresh）；'
+                        '缺省不传、跟随 TBDub 服务端默认（当前 0.0）。'
+                        '调高（0.5~1.5）更严格、听者误对齐更少但句首尾轻声帧可能不同步；'
+                        '调低（约 -1.0）口型更满、听者误对齐回升。')
     # ── 工作流参数 ──
     p.add_argument('--stop-after-translation', action='store_true',
                    help='翻译完成后停止流水线，跳过 TTS / 音频合并 / 最终混音。'
@@ -126,6 +135,8 @@ def main():
             edit_rerun=args.edit_rerun,
             keep_server_files=args.keep_server_files,
             final_lufs=args.final_lufs,
+            lipsync=args.lipsync,
+            lipsync_speak_thresh=args.lipsync_speak_thresh,
         )
     except KeyboardInterrupt:
         print("\n\n用户取消，视频翻译流程已中断。")

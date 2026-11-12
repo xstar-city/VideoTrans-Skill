@@ -328,6 +328,16 @@ def main():
                         f'控制视频合成后的最终音量：服务端在最终混音后把整条音频归一化到此响度。'
                         f'默认 {FINAL_AUDIO_LUFS}（广播电视标准响度）；要更响可调到 -18，要更轻可调到 -30。')
 
+    p.add_argument('--lipsync', action='store_true',
+                   help='每个翻译成片后追加口型对齐（TBDub）：远程重绘嘴部，输出 <原名>_lipsync 成片与质量报告。'
+                        '成本约 10× 视频时长，默认关闭；单条视频上限 300s（超出跳过该条口型），'
+                        '单条失败只警告并继续批量，结束时汇总失败清单，翻译成片照常交付。')
+    p.add_argument('--lipsync-speak-thresh', type=float, default=None,
+                   help='口型「是否说话」判定 logit 阈值（TBDub mask_speak_thresh）；'
+                        '缺省不传、跟随 TBDub 服务端默认（当前 0.0）。'
+                        '调高（0.5~1.5）更严格、听者误对齐更少但句首尾轻声帧可能不同步；'
+                        '调低（约 -1.0）口型更满、听者误对齐回升。')
+
     # 连接目标：--local 直连本机服务端（调试用）；默认走云端调度器自动分配
     p.add_argument('--local', action='store_true',
                    help='连接本机服务端 http://localhost:8000（调试用）；'
@@ -432,6 +442,8 @@ def main():
             task_id_dir=root_dir,
             asr_reselect=args.asr_reselect,
             final_lufs=args.final_lufs,
+            lipsync=args.lipsync,
+            lipsync_speak_thresh=args.lipsync_speak_thresh,
         )
     except KeyboardInterrupt:
         print("\n\n用户取消，批量视频翻译流程已中断。")
