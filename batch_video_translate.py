@@ -18,6 +18,7 @@
             ├── Step 1: 本地提取音频 / 压缩视频
             ├── Step 2: audio_translate.main()      # 远程翻译（上传+执行+下载）
             ├── Step 3: mux_audio_into_video()       # 本地合并音轨（禁止伸缩）
+            │           # 默认打品牌水印：避让选角 + 60s 循环 + 弹出动画
             └── US3 归档
 
 依赖：
@@ -329,9 +330,16 @@ def main():
                         f'默认 {FINAL_AUDIO_LUFS}（广播电视标准响度）；要更响可调到 -18，要更轻可调到 -30。')
 
     p.add_argument('--burn-logo', action=argparse.BooleanOptionalAction, default=True,
-                   help='在翻译成片右上角打品牌水印 logo。默认开启；传 --no-burn-logo 关闭。'
-                        'logo 高度约为视频高度的 3.7%%，上边距 3.5%%、右边距 4%%（详见 品牌水印logo说明.md）。'
+                   help='在翻译成片打品牌水印 logo：默认智能避让选角 + 60s 循环 + 弹出动画'
+                        '（logo 高约视频高 3.7%%，详见 品牌水印logo说明.md）。'
+                        '默认开启；传 --no-burn-logo 关闭。'
                         '打标会对视频流重编码（有 GPU 时走 NVENC 硬件加速），合成耗时会相应增加。')
+    p.add_argument('--burn-logo-corner', choices=['auto', 'tr', 'br', 'bl', 'tl'], default='auto',
+                   help='水印角：auto=抽帧检测四角占用自动避让（默认，优先级 tr>bl>br>tl，'
+                        '原视频自带台标时不叠上去）；tr/bl/br/tl=手动指定。仅 --burn-logo 开启时生效。')
+    p.add_argument('--burn-logo-static', action='store_true',
+                   help='水印整片常亮（旧行为）：关闭 60s 循环与弹出动画；'
+                        '避让选角仍生效。仅 --burn-logo 开启时生效。')
 
     p.add_argument('--lipsync', action='store_true',
                    help='每个翻译成片后追加口型对齐（TBDub）：远程重绘嘴部，输出 <原名>_lipsync 成片与质量报告。'
@@ -450,6 +458,9 @@ def main():
             lipsync=args.lipsync,
             lipsync_speak_thresh=args.lipsync_speak_thresh,
             burn_logo=args.burn_logo,
+            burn_logo_corner=args.burn_logo_corner,
+            burn_logo_hold=999999.0 if args.burn_logo_static else 60.0,
+            burn_logo_pop=not args.burn_logo_static,
         )
     except KeyboardInterrupt:
         print("\n\n用户取消，批量视频翻译流程已中断。")

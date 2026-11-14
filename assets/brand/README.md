@@ -10,7 +10,7 @@
 | `videotrans_glyph.svg` | 星阵 V 纯图形母版（自包含 SVG，48×46 viewBox） |
 
 - 母版尺寸 6156×1204（透明底），管线按视频高度缩放，无需其他尺寸
-- 水印规格：右上角，logo 高 = 3.7% 视频高（1080p≈40px），上边距 3.5% 高、右边距 4% 宽
+- 水印规格：默认角 auto（抽帧检测四角避让选位，tr 为品牌默认位/回退位）；logo 高 = 3.7% 视频高（1080p≈40px），水平边距 4% 宽、垂直边距 3.5% 高（按角取右/左、上/下）
 - 字体 Quicksand Bold（OFL 开源）；V 墨高 ≈ 1.48× 大写高
 - 再生成脚本（Pillow + Quicksand.ttf）：
   `D:\Code\VideoStudio\.superpowers\brainstorm\138457-1794624842\assets\render_logo.py`
