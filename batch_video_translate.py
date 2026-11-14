@@ -328,6 +328,11 @@ def main():
                         f'控制视频合成后的最终音量：服务端在最终混音后把整条音频归一化到此响度。'
                         f'默认 {FINAL_AUDIO_LUFS}（广播电视标准响度）；要更响可调到 -18，要更轻可调到 -30。')
 
+    p.add_argument('--burn-logo', action=argparse.BooleanOptionalAction, default=True,
+                   help='在翻译成片右上角打品牌水印 logo。默认开启；传 --no-burn-logo 关闭。'
+                        'logo 高度约为视频高度的 3.7%%，上边距 3.5%%、右边距 4%%（详见 品牌水印logo说明.md）。'
+                        '打标会对视频流重编码（有 GPU 时走 NVENC 硬件加速），合成耗时会相应增加。')
+
     p.add_argument('--lipsync', action='store_true',
                    help='每个翻译成片后追加口型对齐（TBDub）：远程重绘嘴部，输出 <原名>_lipsync 成片与质量报告。'
                         '成本约 10× 视频时长，默认关闭；单条视频上限 300s（超出跳过该条口型），'
@@ -444,6 +449,7 @@ def main():
             final_lufs=args.final_lufs,
             lipsync=args.lipsync,
             lipsync_speak_thresh=args.lipsync_speak_thresh,
+            burn_logo=args.burn_logo,
         )
     except KeyboardInterrupt:
         print("\n\n用户取消，批量视频翻译流程已中断。")

@@ -1,0 +1,16 @@
+# VideoTrans 品牌 logo 资产
+
+设计定稿：星焰 V · B1（对称点阵 V + Quicksand Bold「ideoTrans」），2026-11-14 拍板。
+
+| 文件 | 用途 |
+|------|------|
+| `videotrans_logo_white_shadow.png` | **管线默认**。白标 + 深色细描边（≈1.6px@40px 高）+ 柔和投影，深浅画面都可读 |
+| `videotrans_logo_white.png` | 纯白透明底，深色画面用 |
+| `videotrans_logo_black.png` | 纯黑（#14161C）透明底，浅色画面用 |
+| `videotrans_glyph.svg` | 星阵 V 纯图形母版（自包含 SVG，48×46 viewBox） |
+
+- 母版尺寸 6156×1204（透明底），管线按视频高度缩放，无需其他尺寸
+- 水印规格：右上角，logo 高 = 3.7% 视频高（1080p≈40px），上边距 3.5% 高、右边距 4% 宽
+- 字体 Quicksand Bold（OFL 开源）；V 墨高 ≈ 1.48× 大写高
+- 再生成脚本（Pillow + Quicksand.ttf）：
+  `D:\Code\VideoStudio\.superpowers\brainstorm\138457-1794624842\assets\render_logo.py`

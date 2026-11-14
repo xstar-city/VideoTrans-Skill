@@ -10,6 +10,7 @@
       ├── Step 2: audio_translate.main()         # 直接调用（同进程，非 subprocess；
       │           经 resolve_server 解析服务端地址，云端调度器/--local 均在此解析）
       ├── Step 3: mux_audio_into_video()         # 本地 ffmpeg（视频画面不做任何伸缩）
+      │           # 默认在成片右上角打品牌水印 logo；--no-burn-logo 关闭
       └── Step 4: lipsync（可选）—— 上传成片 → 远程口型对齐 → 下载 _lipsync 成片
 
 依赖：
@@ -50,6 +51,10 @@ from Common.video_utils import (
     mux_audio_into_video,
 )
 from remote_client import resolve_server
+
+
+# 品牌水印 logo 资产路径（默认水印图：透明底白标 + 描边 + 投影）
+BRAND_LOGO_PATH = Path(__file__).resolve().parent / "assets" / "brand" / "videotrans_logo_white_shadow.png"
 
 
 # ============================================================
@@ -300,6 +305,7 @@ def process_video_pipeline(
     final_lufs: float = FINAL_AUDIO_LUFS,
     lipsync: bool = False,
     lipsync_speak_thresh: float | None = None,
+    burn_logo: bool = True,
 ):
     """视频翻译主流程：提取音频 -> 远程翻译 -> 本地原视频画面 + 新音轨 mux。
 
@@ -575,6 +581,14 @@ def process_video_pipeline(
     step_start = time.perf_counter()
     _log("--- Step 3: 合并音轨 ---")
 
+    # 品牌水印：默认打标；资产缺失时警告一次并降级为不打标，不阻断合成
+    logo_png: Path | None = None
+    if burn_logo:
+        if BRAND_LOGO_PATH.exists():
+            logo_png = BRAND_LOGO_PATH
+        else:
+            print(f"[警告] 品牌水印 logo 资产缺失，本次合成不打标: {BRAND_LOGO_PATH}")
+
     # 合成前同步检查：确保本地文件与服务端一致（所有模式统一执行）
     # 防止服务端重新生成的文件（如 combined.mp3/final.mp3）未被下载到本地
     # 批量模式下，跳过的视频也需要同步（服务端 -> 客户端），
@@ -633,9 +647,9 @@ def process_video_pipeline(
                     print(f"最终音频未找到 ({video_path.name}, {code})，跳过音轨合并")
                     continue
 
-                # 视频不做任何伸缩，直接 mux
+                # 视频不做任何伸缩，直接 mux；logo_png 非 None 时右上角叠加品牌水印
                 _log(f"  合并音轨: {video_path.name} + {final_audio.name} -> {out_video.name}...")
-                mux_audio_into_video(video_path, final_audio, out_video)
+                mux_audio_into_video(video_path, final_audio, out_video, logo_png=logo_png)
                 _log(f"  翻译视频已保存: {out_video}")
 
             except Exception as e:
@@ -681,7 +695,7 @@ def process_video_pipeline(
 # 独立采样机会——LLM 输出有随机性，重试同一模型也可能给出不同译文。
 # 这是有意设计，列表去重会减少重试机会，请勿"修正"重复项。
 # 成本分工：专用翻译模型免费、打头做单句大头采样，通用模型计费、兜底语义与指令跟随（专用不服从长度指令时由方向校验拒绝后落到通用段）。
-DEFAULT_MODELS = ['index-translate-35b', 'index-translate-35b', 'deepseek-v4.1-flash', 'deepseek-v4.1-flash', 'deepseek-v4.1-flash', 'gpt-6-luna', 'gemini-3.8-flash']
+DEFAULT_MODELS = ['index-translate-35b', 'deepseek-v4.1-flash', 'deepseek-v4.1-flash', 'deepseek-v4.1-flash', 'gpt-6-luna', 'gemini-3.8-flash']
 
 # TTS 语速偏好 CLI 校验（argparse type）：'auto'/'none'/空 → None（Auto
 # 模式，服务端按语言对语速特性自动定值）；数字 → 校验 [0.5, 2.0]
@@ -741,6 +755,11 @@ def main():
                         f'（EBU R128 / ATSC A/85 广播电视响度标准，数值越接近 0 越响）。'
                         f'控制视频合成后的最终音量：服务端在最终混音后把整条音频归一化到此响度。'
                         f'默认 {FINAL_AUDIO_LUFS}（广播电视标准响度）；要更响可调到 -18，要更轻可调到 -30。')
+
+    p.add_argument('--burn-logo', action=argparse.BooleanOptionalAction, default=True,
+                   help='在翻译成片右上角打品牌水印 logo。默认开启；传 --no-burn-logo 关闭。'
+                        'logo 高度约为视频高度的 3.7%%，上边距 3.5%%、右边距 4%%（详见 品牌水印logo说明.md）。'
+                        '打标会对视频流重编码（有 GPU 时走 NVENC 硬件加速），合成耗时会相应增加。')
 
     p.add_argument('--lipsync', action='store_true',
                    help='翻译成片后追加口型对齐（TBDub）：上传成片到节点远程重绘嘴部，'
@@ -837,6 +856,7 @@ def main():
             final_lufs=args.final_lufs,
             lipsync=args.lipsync,
             lipsync_speak_thresh=args.lipsync_speak_thresh,
+            burn_logo=args.burn_logo,
         )
     except KeyboardInterrupt:
         print("\n\n用户取消，视频翻译流程已中断。")

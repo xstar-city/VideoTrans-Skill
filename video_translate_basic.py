@@ -58,6 +58,10 @@ def main():
                         f'（EBU R128 / ATSC A/85 广播电视响度标准，数值越接近 0 越响）。'
                         f'控制视频合成后的最终音量：服务端在最终混音后把整条音频归一化到此响度。'
                         f'默认 {FINAL_AUDIO_LUFS}（广播电视标准响度）；要更响可调到 -18，要更轻可调到 -30。')
+    p.add_argument('--burn-logo', action=argparse.BooleanOptionalAction, default=True,
+                   help='在翻译成片右上角打品牌水印 logo。默认开启；传 --no-burn-logo 关闭。'
+                        'logo 高度约为视频高度的 3.7%%，上边距 3.5%%、右边距 4%%（详见 品牌水印logo说明.md）。'
+                        '打标会对视频流重编码（有 GPU 时走 NVENC 硬件加速），合成耗时会相应增加。')
     p.add_argument("--translation-models", default=",".join(DEFAULT_MODELS), help="翻译模型列表，以逗号分隔，按顺序依次尝试。同一模型可重复出现，重复=失败后用该模型再采样一次。默认使用与完整版相同的模型列表。")
     p.add_argument("--extra-translation-guideline", default=None, help="额外翻译指南文本文件路径")
     p.add_argument('--lipsync', action='store_true',
@@ -137,6 +141,7 @@ def main():
             final_lufs=args.final_lufs,
             lipsync=args.lipsync,
             lipsync_speak_thresh=args.lipsync_speak_thresh,
+            burn_logo=args.burn_logo,
         )
     except KeyboardInterrupt:
         print("\n\n用户取消，视频翻译流程已中断。")
