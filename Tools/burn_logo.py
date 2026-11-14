@@ -155,8 +155,8 @@ def _build_parser() -> argparse.ArgumentParser:
                         help="弹出动画时长（秒），默认 0.4")
     parser.add_argument("--logo", type=Path, default=BRAND_LOGO_PATH,
                         help="水印 PNG 路径，默认用品牌默认资产 videotrans_logo_white_shadow.png")
-    parser.add_argument("--height-ratio", type=float, default=0.037,
-                        help="logo 高度 = 视频高度 × 此比例（默认 0.037，即 3.7%%，与翻译管线一致）")
+    parser.add_argument("--height-ratio", type=float, default=0.055,
+                        help="logo 高度 = 视频高度 × 此比例（默认 0.055，即 5.5%%，与翻译管线一致）")
     parser.add_argument("--min-size", type=int, default=24,
                         help="logo 最小高度（像素），默认 24")
     parser.add_argument("--suffix", default="_logo",

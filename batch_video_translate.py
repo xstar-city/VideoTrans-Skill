@@ -330,13 +330,14 @@ def main():
                         f'默认 {FINAL_AUDIO_LUFS}（广播电视标准响度）；要更响可调到 -18，要更轻可调到 -30。')
 
     p.add_argument('--burn-logo', action=argparse.BooleanOptionalAction, default=True,
-                   help='在翻译成片打品牌水印 logo：默认智能避让选角 + 60s 循环 + 弹出动画'
-                        '（logo 高约视频高 3.7%%，详见 品牌水印logo说明.md）。'
+                   help='在翻译成片打品牌水印 logo：默认智能避让选角（对角优先） + 60s 循环 + 弹出动画'
+                        '（logo 高约视频高 5.5%%，详见 品牌水印logo说明.md）。'
                         '默认开启；传 --no-burn-logo 关闭。'
                         '打标会对视频流重编码（有 GPU 时走 NVENC 硬件加速），合成耗时会相应增加。')
     p.add_argument('--burn-logo-corner', choices=['auto', 'tr', 'br', 'bl', 'tl'], default='auto',
-                   help='水印角：auto=抽帧检测四角占用自动避让（默认，优先级 tr>bl>br>tl，'
-                        '原视频自带台标时不叠上去）；tr/bl/br/tl=手动指定。仅 --burn-logo 开启时生效。')
+                   help='水印角：auto=抽帧检测四角占用自动避让（默认，对角优先：无占用选 tr，'
+                        '有占用优先选占用角的对角，原视频自带台标时不叠上去）；'
+                        'tr/bl/br/tl=手动指定。仅 --burn-logo 开启时生效。')
     p.add_argument('--burn-logo-static', action='store_true',
                    help='水印整片常亮（旧行为）：关闭 60s 循环与弹出动画；'
                         '避让选角仍生效。仅 --burn-logo 开启时生效。')
