@@ -292,6 +292,7 @@ def process_video_pipeline(
     denoise: str = "aggressive",
     asr_mode: str = "precise",
     translation_models: str = "",
+    review_models: str | None = None,
     tts_aware_max_retries: int = TTS_AWARE_MAX_DURATION_RETRIES,
     tts_speech_rate_preference: float | None = None,
     tts_aware_min_candidate_count: int = TTS_AWARE_MIN_CANDIDATE_COUNT,
@@ -474,6 +475,10 @@ def process_video_pipeline(
         audio_argv.extend(["--asr-mode", asr_mode])
         if translation_models:
             audio_argv.extend(["--translation-models", translation_models])
+        # 审查模型链：纯传参；缺省不传则服务端沿用翻译模型链通用段审查
+        # （00 原则 39，无提档前插）
+        if review_models:
+            audio_argv.extend(["--review-models", review_models])
         audio_argv.extend(["--tts-aware-max-retries", str(tts_aware_max_retries)])
         # None（Auto）透传为 'auto'，服务端按语言对语速特性自动定值
         audio_argv.extend(["--tts-speech-rate-preference",
@@ -709,6 +714,9 @@ def process_video_pipeline(
 # 成本分工：专用翻译模型免费、打头做单句大头采样，通用模型计费、兜底语义与指令跟随（专用不服从长度指令时由方向校验拒绝后落到通用段）。
 DEFAULT_MODELS = ['index-translate-35b', 'deepseek-v4.1-flash', 'deepseek-v4.1-flash', 'deepseek-v4.1-flash', 'gpt-6-luna', 'gemini-3.8-flash']
 
+# 审查链由 --review-models 显式定义；缺省不传则服务端用翻译模型链通用段
+# 审查（00 原则 39），客户端不设默认审查链。
+
 # TTS 语速偏好 CLI 校验（argparse type）：'auto'/'none'/空 → None（Auto
 # 模式，服务端按语言对语速特性自动定值）；数字 → 校验 [0.5, 2.0]
 def _speech_rate_preference_arg(value: str):
@@ -747,6 +755,10 @@ def main():
                         '视觉信号辅助说话人切分。最终合成视频仍使用本地高清原版。')
 
     p.add_argument('--translation-models', default=",".join(DEFAULT_MODELS), help='翻译模型列表，以逗号分隔，按顺序依次尝试。同一模型可重复出现，重复=失败后用该模型再采样一次。空值使用默认模型。理论上可接任意模型，未来可拓展。')
+    p.add_argument('--review-models', default=None,
+                   help='审查模型列表，逗号分隔，仅通用模型有效（专用自动过滤）；'
+                        '同一模型可重复=多次采样。'
+                        '缺省不传则服务端沿用翻译模型链通用段审查。')
     p.add_argument('--extra-translation-guideline', help='包含额外翻译指南（e.g.定制化场景要求）的文本文件路径（可选参数）')
     p.add_argument('--tts-aware-max-retries', type=int, default=TTS_AWARE_MAX_DURATION_RETRIES,
                    help=f'TTS感知翻译中每句的自适应翻译重试次数（默认: {TTS_AWARE_MAX_DURATION_RETRIES}）')
@@ -863,6 +875,7 @@ def main():
             denoise=args.denoise,
             asr_mode=args.asr_mode,
             translation_models=args.translation_models,
+            review_models=args.review_models,
             tts_aware_max_retries=args.tts_aware_max_retries,
             tts_speech_rate_preference=args.tts_speech_rate_preference,
             tts_aware_min_candidate_count=args.tts_aware_min_candidate_count,
