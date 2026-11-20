@@ -5,8 +5,10 @@
 成片默认打同款水印（Common.video_utils.ffmpeg_ops 的 mux_audio_into_video
 logo_png 分支），本工具不改动那条管线，只用于给成品视频补打/重打水印。
 
-检测、位置与滤镜链逻辑抽在 Common.video_utils.logo_overlay 共享模块
-（2026-11-14 品牌水印统一升级：mux 管线与本工具同一实现），本文件只保留
+--corner auto（默认）先视觉模型看抽帧选最空角（logo_vision_select，未配置
+网关或视觉失败自动回退统计），统计口径：无占用选 br（品牌默认位）、占用角
+对角优先。检测、位置与滤镜链逻辑抽在 Common.video_utils.logo_overlay 共享
+模块（2026-11-14 品牌水印统一升级：mux 管线与本工具同一实现），本文件只保留
 CLI 编排。默认循环节奏：每周期起点弹出 0.4s → 常亮 60s → 淡出 1s →
 熄灭 2s → 淡入 1s（周期 64 秒）；--hold 取超大值（如 9999）即整片常亮。
 
@@ -16,7 +18,7 @@ CLI 编排。默认循环节奏：每周期起点弹出 0.4s → 常亮 60s → 
     python Tools/burn_logo.py "1.mp4" --dry-run              # 只看检测结果与命令
 
 依赖：videotrans conda 环境（Common 已随环境安装，import 与 cwd 无关；
-numpy/PIL 仅检测需要，缺失时回退 tr）；ffmpeg/ffprobe 在 PATH。
+numpy/PIL 仅检测需要，缺失时回退 br）；ffmpeg/ffprobe 在 PATH。
 """
 from __future__ import annotations
 
@@ -25,6 +27,8 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from Common.video_utils.logo_overlay import (
     build_logo_filter_chain,
@@ -36,6 +40,7 @@ from Common.video_utils.probe import (
     get_video_dimensions,
     get_video_duration,
 )
+from logo_vision_select import select_logo_corner
 
 # 品牌默认水印资产（与 video_translate.py 的 BRAND_LOGO_PATH 同源，Tools/ 下多一级目录）
 BRAND_LOGO_PATH = Path(__file__).resolve().parent.parent / "assets" / "brand" / "videotrans_logo_white_shadow.png"
@@ -79,7 +84,10 @@ def process_video(video: Path, args: argparse.Namespace, logo_path: Path, use_gp
 
     if args.corner == "auto":
         print(f"  分辨率 {video_w}x{video_h}，时长 {duration:.3f}s，自动选角：")
-        corner = detect_corner(video)
+        # 先视觉后统计：视觉选角成功由模块自身打印来源/corner/reason；
+        # 未配置网关或视觉失败返回 None，走原四角统计检测
+        picked = select_logo_corner(video)
+        corner = picked["corner"] if picked else detect_corner(video)
     else:
         corner = args.corner
         print(f"  分辨率 {video_w}x{video_h}，时长 {duration:.3f}s，指定水印角: {corner}")
@@ -140,7 +148,8 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("videos", nargs="+", metavar="视频",
                         help="待打标视频文件（支持多个，逐个处理，单个失败警告后继续）")
     parser.add_argument("--corner", choices=["auto", "tr", "br", "bl", "tl"], default="auto",
-                        help="水印角：auto=抽帧检测四角占用自动选位（默认，优先级 tr>bl>br>tl）；"
+                        help="水印角：auto=视觉模型看抽帧选最空角（默认，未配置网关或失败"
+                             "回退统计；统计口径无占用选 br 品牌默认位）；"
                              "tr/bl/br/tl=手动指定（tr=右上，bl=左下，br=右下，tl=左上）")
     parser.add_argument("--hold", type=float, default=60.0,
                         help="每个循环周期内 logo 常亮时长（秒），默认 60；取超大值（如 9999）即整片常亮")

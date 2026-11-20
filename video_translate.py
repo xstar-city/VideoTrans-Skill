@@ -51,6 +51,7 @@ from Common.video_utils import (
     extract_audio_ffmpeg,
     mux_audio_into_video,
 )
+from logo_vision_select import select_logo_corner
 from remote_client import resolve_server
 
 
@@ -620,6 +621,9 @@ def process_video_pipeline(
     except Exception as e:
         print(f"  [警告] 合成前文件同步检查失败: {e}")
 
+    # 视觉选角结果按 video_path 缓存：选角只依赖原视频、与目标语言无关，避免多语言全量首跑重复抽帧+调模型
+    video_corner_cache: dict = {}
+
     for code in target_codes:
         _log(f"处理语言: {code}")
         # Step 1 因"目标视频已存在"被跳过的视频也参与合成检查：
@@ -660,9 +664,19 @@ def process_video_pipeline(
 
                 # 视频不做任何伸缩，直接 mux；logo_png 非 None 时叠加品牌水印
                 # （默认避让选角 + 60s 循环 + 弹出动画，共享实现 logo_overlay）
+                # 视觉选角：打标开启且 corner=auto 时先问视觉模型；未配置网关/失败
+                # 返回 None 维持 auto（mux 内部再走本地统计），显式指定角完全绕过视觉
+                mux_corner = burn_logo_corner
+                if logo_png is not None and burn_logo_corner == "auto":
+                    if video_path not in video_corner_cache:
+                        video_corner_cache[video_path] = select_logo_corner(video_path)
+                    picked = video_corner_cache[video_path]
+                    if picked:
+                        mux_corner = picked["corner"]
+                        print(f"  [logo选角] 视觉选角生效（{picked.get('model', '未知模型')}）: {mux_corner}")
                 _log(f"  合并音轨: {video_path.name} + {final_audio.name} -> {out_video.name}...")
                 mux_audio_into_video(video_path, final_audio, out_video, logo_png=logo_png,
-                                     logo_corner=burn_logo_corner,
+                                     logo_corner=mux_corner,
                                      logo_hold=burn_logo_hold,
                                      logo_fade=burn_logo_fade,
                                      logo_rest=burn_logo_rest,
