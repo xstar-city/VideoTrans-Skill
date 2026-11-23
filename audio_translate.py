@@ -714,6 +714,12 @@ def _parse_warning_codes(stdout_lines: list[str]) -> list[str]:
 # 编辑重跑检测到变更的 dest_dir 集合（供 video_translate.py 决定删除哪些已翻译视频）
 edit_rerun_had_changes: set[str] = set()
 
+# 编辑重跑变更明细（dest_dir -> {asr_level, changed_stems, lang_changed_stems,
+# mix_only}）：Step 2 成片删除消费 asr_level/lang_changed_stems；口型增量由
+# edit_rerun 句级联动就地删除 + Step 4 片段级幂等实现，Step 4 不读本表；
+# mix_only 仅诊断输出，无代码消费（结构见 edit_rerun._summarize_change_details）
+edit_rerun_change_details: dict[str, dict] = {}
+
 # ─── 主流程 ────────────────────────────────────────────────
 
 # TTS 语速偏好 CLI 校验（argparse type）：'auto'/'none'/空 → None（Auto
@@ -1065,8 +1071,8 @@ def main():
         input_sync_info.append((p.parent, _compute_dest_dir(p)))
 
     if args.edit_rerun:
-        global edit_rerun_had_changes
-        edit_rerun_had_changes = preprocess_edit_rerun(
+        global edit_rerun_had_changes, edit_rerun_change_details
+        edit_rerun_had_changes, edit_rerun_change_details = preprocess_edit_rerun(
             client=client,
             task_id=task_id,
             input_paths=input_paths,

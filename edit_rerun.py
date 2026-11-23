@@ -28,6 +28,7 @@
 | 改翻译指南    | 编辑 segments/{lang}/translation_guidelines.txt | 下载服务端指南对比，内容不一致    | 上传新指南；删除该语言目录下所有翻译 txt + TTS 产物 + combined/final，强制重新翻译 |
 | 删非语音片段   | 删除 segments/non_speech_vocal_events/{clip}.mp3 | 本地片段缺失               | 删除服务端对应片段 + 删除所有语言 final.mp3 触发重新混音                  |
 | 删残差噪音片段 | 删除 segments/asr_residual_noise/{clip}.mp3 | 本地片段缺失               | 删除服务端对应片段 + 删除所有语言 final.mp3 触发重新混音                  |
+| 句级变更联动口型 | 任何句级变更场景（改ASR文本/字幕、删ASR句、改译文/翻译字幕、替换合成音频、删句文本/音频、改翻译指南） | （随各场景自动执行） | 除既有删除外，同步删除该句所在 span 的口型片段：按 segments/lipsync/lipsync-plan.json 的 spans[].stems 定位 span → 删 segments/lipsync/{视频名}_span{NN}_hd.mp4 与各语言 segments/<语言>/lipsync/*_span{NN}.mp4（含同名 .report.md）；plan 不存在或该句不在任何 span → 跳过不报错（删ASR句/新增ASR/时长变更使句窗结构变更时，plan 由口型阶段按存档指纹自动判陈旧重分析，全部切片/片段作废）；本行删除仅本地，服务端口型副本靠生成后瘦身与归档清理 |
 
 处理完成后，服务端跳过整个 ASR 流程（人声分离、语音识别、残差噪音提取），直接从翻译步骤开始，
 仅重跑受影响的部分。
@@ -71,6 +72,7 @@ from Common.config import (
 )
 from Common.language_map import get_language_dir_name, normalize_target_language_codes
 
+import lipsync_units as lsu
 from remote_client import RemoteScriptClient
 
 
@@ -369,6 +371,76 @@ def _validate_asr_txt_for_new_segment(txt_path: Path) -> tuple[str, float] | Non
     return (stem, duration_s)
 
 
+# ASR 级变更 action（下游所有语言的译文/合成音频全部重做 → 成片删除 = 全语言）
+_ASR_LEVEL_ACTIONS = frozenset({
+    "modify_asr_srt", "modify_asr_text", "add_asr_text", "delete_asr_sentence",
+})
+
+# 纯混音变更 action（只触发 final.mp3 重新混音，无句级变更 → 口型不动）
+_MIX_ONLY_ACTIONS = frozenset({
+    "delete_non_speech_event", "delete_residual_noise",
+})
+
+
+def _summarize_change_details(input_changes: list[dict],
+                              local_segments_dir: Path) -> dict:
+    """把单输入的返修变更汇总为结构化明细（语言感知）。
+
+    返回 {asr_level, changed_stems, lang_changed_stems, mix_only}：
+    - asr_level: 存在 ASR 级变更（改ASR/删ASR句/新增ASR）——成片删除 = 全语言；
+    - changed_stems: ASR 级句变更 stems（下游所有语言的译文/合成音频重做）；
+    - lang_changed_stems: {语言目录名: 句变更 stems}——只影响该语言；
+    - mix_only: 仅混音变更（删非语音/残差片段），无句级变更——口型不动。
+    """
+    detail: dict = {
+        "asr_level": False,
+        "changed_stems": set(),
+        "lang_changed_stems": {},
+        "mix_only": False,
+    }
+    for change in input_changes:
+        action = change["action"]
+        if action in _ASR_LEVEL_ACTIONS:
+            detail["asr_level"] = True
+            if action == "modify_asr_srt":
+                detail["changed_stems"] |= {
+                    t["stem"] for t in change.get("details", {}).get("stem_texts", [])
+                }
+            elif change.get("stem"):
+                detail["changed_stems"].add(change["stem"])
+        elif action in _MIX_ONLY_ACTIONS:
+            detail["mix_only"] = True
+        elif action == "modify_translation_guidelines":
+            # 指南变更 = 该语言全部句子重译：句变更 stems 全集优先取场景 9
+            # 删除前捕获的 details.stems（本地 txt 已随之删光，事后 glob 只
+            # 得空集）；本地目录现存 txt 作兜底并集
+            lang_dir_name = change.get("target_lang")
+            stems: set[str] = set(change.get("details", {}).get("stems") or [])
+            local_lang_dir = local_segments_dir / lang_dir_name if lang_dir_name else None
+            if local_lang_dir is not None and local_lang_dir.is_dir():
+                stems |= {
+                    f.stem for f in local_lang_dir.glob("*.txt")
+                    if f.name not in (TRANSLATION_GUIDELINES_FILENAME,
+                                      FULL_TRANSLATION_SRT_FILENAME)
+                }
+            detail["lang_changed_stems"].setdefault(lang_dir_name, set()).update(stems)
+        elif action == "modify_translation_srt":
+            lang_dir_name = change.get("target_lang")
+            detail["lang_changed_stems"].setdefault(lang_dir_name, set()).update(
+                t["stem"] for t in change.get("details", {}).get("stem_texts", [])
+            )
+        elif action == "delete_language":
+            # 语言整体删除：无句级明细（该语言成片/片段随之退役，不触发删除）
+            detail["lang_changed_stems"].setdefault(change.get("target_lang"), set())
+        else:
+            # modify_translation / replace_tts_audio / delete_tts_audio / delete_translation
+            lang_dir_name = change.get("target_lang")
+            if change.get("stem"):
+                detail["lang_changed_stems"].setdefault(
+                    lang_dir_name, set()).add(change["stem"])
+    return detail
+
+
 def _detect_and_apply_edits(
     client: RemoteScriptClient,
     task_id: str,
@@ -394,8 +466,13 @@ def _detect_and_apply_edits(
     10. 删非语音片段：本地 non_speech_vocal_events/{clip}.mp3 缺失 -> 删除服务端片段 + 删除所有语言 final.mp3 触发重新混音
     11. 删残差噪音片段：本地 asr_residual_noise/{clip}.mp3 缺失 -> 删除服务端片段 + 删除所有语言 final.mp3 触发重新混音
 
-    所有删除操作同时清理服务端和客户端本地文件，避免后续同步混乱。
+    常规删除操作同时清理服务端和客户端本地文件，避免后续同步混乱；例外：
+    句级变更联动口型删除（delete_span_artifacts）仅清客户端本地——服务端
+    口型副本靠生成后瘦身与 US3 归档清理。
     每次会话结束后，变更详情（含文本前后内容）追加到 segments/edit_rerun_log.jsonl。
+
+    句级变更联动口型：句级变更句所在 span 的 HD 切片与各语言口型片段一并
+    删除（plan 不存在或该句不在任何 span → 跳过不报错）。
 
     Args:
         client: 远程脚本客户端
@@ -404,6 +481,13 @@ def _detect_and_apply_edits(
         target_codes: 目标语言代码列表
         compute_dest_dir: 计算输入文件在服务端工作目录中的子目录名的函数
                         （由 audio_translate.py 提供，避免重复实现）
+
+    Returns:
+        (changed_dest_dirs, change_details)：
+        - changed_dest_dirs: 有变更的 dest_dir 集合（既有语义不变）；
+        - change_details: {dest_dir: {asr_level, changed_stems,
+          lang_changed_stems, mix_only}}——供 video_translate.py Step 2
+          成片删除语言感知与 Step 4 口型增量消费。
     """
     upload_list: list[tuple[Path, str]] = []   # (本地文件路径, 服务端相对路径)
     delete_files: list[str] = []
@@ -413,6 +497,8 @@ def _detect_and_apply_edits(
 
     # 收集返修日志数据（按输入分组）
     rerun_log_groups: list[dict] = []  # [{dest_dir, input_name, changes}, ...]
+    # 变更明细（dest_dir -> 结构化明细，供 video_translate Step 2/4 消费）
+    change_details: dict[str, dict] = {}
 
     for input_path in input_paths:
         p = Path(input_path)
@@ -918,6 +1004,10 @@ def _detect_and_apply_edits(
                         COMBINED_AUDIO_FILENAME,
                         FINAL_AUDIO_FILENAME,
                     })
+                    # 句变更 stems 全集先于本地删除捕获（以服务端清单为准）：
+                    # 本场景随后即删光该语言本地翻译 txt，事后 glob 只得空集，
+                    # 句级口型联动删除会被打空
+                    guideline_stems: set[str] = set()
                     for server_file in server_lang_files_info:
                         if server_file in _PROTECTED_FILES:
                             continue
@@ -928,6 +1018,7 @@ def _detect_and_apply_edits(
                             if ext in ("mp3", "md"):
                                 _delete_local_tts_artifacts(local_lang_dir, stem)
                             elif ext == "txt":
+                                guideline_stems.add(stem)
                                 _local_txt = local_lang_dir / server_file
                                 if _local_txt.exists():
                                     _local_txt.unlink()
@@ -941,7 +1032,8 @@ def _detect_and_apply_edits(
                         if _local_f.exists():
                             _local_f.unlink()
                     print(f"    已删除 {lang_dir_name}/ 下所有翻译产物，服务端将用新指南重新翻译")
-                    # 收集返修日志
+                    # 收集返修日志（details.stems = 删除前捕获的该语言全部句
+                    # stems，供变更明细句级联动使用）
                     input_changes.append({
                         "action": "modify_translation_guidelines",
                         "stem": None,
@@ -949,6 +1041,7 @@ def _detect_and_apply_edits(
                         "details": {
                             "old_text": server_guidelines_content or "",
                             "new_text": local_guidelines_content,
+                            "stems": sorted(guideline_stems),
                         },
                     })
 
@@ -1067,6 +1160,31 @@ def _detect_and_apply_edits(
             })
             summary = _build_change_summary(input_changes)
             _log(f"{_vid} {summary}")
+
+            # ── 变更明细结构化 + 句级变更联动删除口型片段 ──
+            # （句级变更 → 删除该句所在 span 的 HD 切片与各语言口型片段）
+            detail = _summarize_change_details(input_changes, local_segments_dir)
+            change_details[dest_dir] = detail
+            sentence_stems = set(detail["changed_stems"])
+            for stems in detail["lang_changed_stems"].values():
+                sentence_stems |= stems
+            if sentence_stems:
+                plan_file = lsu.plan_path(local_segments_dir)
+                plan, plan_err = lsu.load_plan(plan_file)
+                if plan is None and plan_file.exists():
+                    # 区分「无 plan」（静默跳过）与「plan 损坏」：
+                    # 后者提示一行便于发现，重分析由口型阶段按存档指纹自动触发
+                    print(f"  {_vid} [句级变更联动] 口型 plan 不可读"
+                          f"（{plan_err}），跳过联动删除")
+                if plan is not None:
+                    span_indices = lsu.stems_to_span_indices(plan, sentence_stems)
+                    if span_indices:
+                        deleted = lsu.delete_span_artifacts(
+                            local_segments_dir, p.stem, span_indices)
+                        if deleted:
+                            print(f"  {_vid} [句级变更联动] 已删除 "
+                                  f"{len(deleted)} 个口型切片/片段"
+                                  f"（spans {sorted(span_indices)}）")
         else:
             _log(f"{_vid} 未检测到编辑变更")
 
@@ -1195,7 +1313,7 @@ def _detect_and_apply_edits(
         changed_dest_dirs.add(d.split('/', 1)[0])
     if not changed_dest_dirs:
         _log("未检测到任何编辑变更，服务端文件已是最新。")
-    return changed_dest_dirs
+    return changed_dest_dirs, change_details
 
 
 def preprocess_edit_rerun(
@@ -1219,6 +1337,10 @@ def preprocess_edit_rerun(
         input_paths: 输入音频文件路径列表
         target_languages: 目标语言原始字符串列表（来自 args.targets）
         compute_dest_dir: 计算输入文件在服务端工作目录中的子目录名的函数
+
+    Returns:
+        (changed_dest_dirs, change_details)：有变更的 dest_dir 集合 + 结构化
+        变更明细（见 _detect_and_apply_edits docstring）。
     """
     if not task_id:
         _log("[错误] 编辑重跑模式需要已有的 task_id，但未找到 .vt_task_id 文件。")
@@ -1258,8 +1380,9 @@ def preprocess_edit_rerun(
     # 解析目标语言
     target_codes = normalize_target_language_codes(target_languages) if target_languages else []
 
-    # 执行编辑检测和变更，返回有变更的 dest_dir 集合
-    changed_dest_dirs = _detect_and_apply_edits(client, task_id, input_paths, target_codes, compute_dest_dir)
+    # 执行编辑检测和变更，返回有变更的 dest_dir 集合 + 结构化变更明细
+    changed_dest_dirs, change_details = _detect_and_apply_edits(
+        client, task_id, input_paths, target_codes, compute_dest_dir)
 
     _log("--- 编辑重跑预处理完成 ---")
-    return changed_dest_dirs
+    return changed_dest_dirs, change_details

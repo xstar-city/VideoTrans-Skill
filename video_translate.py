@@ -7,12 +7,14 @@
 调用链：
     video_translate.py
       ├── Step 1: extract_audio_ffmpeg()         # 本地 ffmpeg
+      │           # -v / --lipsync 任一开启：compress_video_for_upload() 压缩上传
       ├── Step 2: audio_translate.main()         # 直接调用（同进程，非 subprocess；
       │           经 resolve_server 解析服务端地址，云端调度器/--local 均在此解析）
       ├── Step 3: mux_audio_into_video()         # 本地 ffmpeg（视频画面不做任何伸缩）
       │           # 默认打品牌水印：避让选角 + 60s 循环 + 弹出动画；--no-burn-logo 关闭、
       │           # --burn-logo-corner 指定/避让选角、--burn-logo-static 旧行为整片常亮
-      └── Step 4: lipsync（可选）—— 上传成片 → 远程口型对齐 → 下载 _lipsync 成片
+      └── Step 4: lipsync（可选，两阶段）—— 压缩视频远程分析（归属计划）→
+                  逐 span HD 片段远程生成口型片段 → 本地装配 _lipsync 成片
 
 依赖：
     - ffmpeg / ffprobe 在 PATH 中可用
@@ -36,6 +38,7 @@ from pathlib import Path
 
 from Common.asr_languages import ALL_ASR_LANGUAGE_CODES
 from Common.config import (
+    ASR_DIRNAME,
     FINAL_AUDIO_FILENAME,
     FINAL_AUDIO_LUFS,
     TTS_AWARE_MIN_CANDIDATE_COUNT,
@@ -51,6 +54,7 @@ from Common.video_utils import (
     extract_audio_ffmpeg,
     mux_audio_into_video,
 )
+import lipsync_units as lsu
 from logo_vision_select import select_logo_corner
 from remote_client import resolve_server
 
@@ -87,21 +91,413 @@ def build_lipsync_output_path(out_video: Path) -> Path:
     return out_video.with_name(out_video.stem + "_lipsync" + out_video.suffix)
 
 
-def _download_lipsync_report(client, task_id: str, remote_report: str,
-                             lipsync_path: Path) -> Path | None:
-    """尽力下载质量报告；失败仅告警并返回 None（不影响口型成片与失败归类）。
+def _lipsync_wait(client, task_id: str) -> dict:
+    """等待远程口型任务完成；Ctrl+C 通知服务端取消后原样上抛（130 链路）。"""
+    last_line = 0
 
-    成功与失败分支都调用：TBDub 判「无合格说话区间」等情形只有报告里的拒因，
-    调 --lipsync-speak-thresh 时需要对照。
+    def on_progress(status_info):
+        """增量日志回调：照抄 audio_translate.py 的 stdout 打印口径。"""
+        nonlocal last_line
+        stdout = status_info.get("stdout", "")
+        if stdout:
+            print(stdout, end='', flush=True)
+        last_line = status_info.get("total_lines", last_line)
+
+    try:
+        return client.wait(task_id, poll_interval=2.0, on_progress=on_progress)
+    except KeyboardInterrupt:
+        # 通知服务端取消（尽力），否则节点上留占 GPU 的孤儿任务
+        print(f"\n中断信号收到，正在取消服务端口型任务 {task_id}...")
+        try:
+            client.cancel(task_id)
+            print("  服务端任务已请求取消")
+        except Exception as e:
+            print(f"  [警告] 取消请求失败: {e}")
+        print(f"  task_id={task_id} 已保存，重跑可恢复。")
+        raise
+
+
+def _lipsync_run_script(client, task_id: str, script_args: list[str],
+                        label: str) -> None:
+    """执行 lipsync_stage.py 并等待成功；失败抛 RuntimeError（由调用方重试/告警）。
+
+    Ctrl+C 在 run 与 wait 两个阶段都通知服务端取消：run 已在服务端启动
+    脚本、客户端尚未进入 wait 的窗口内中断时，同样要取消服务端任务，
+    否则节点上留孤儿任务占 GPU（409 一对一约束还会阻塞后续请求）。
     """
     try:
-        report_path = lipsync_path.with_name(lipsync_path.stem + ".report.md")
-        client.download(task_id, remote_report, local_path=report_path)
-        print(f"  质量报告已保存: {report_path.name}")
-        return report_path
+        client.run("lipsync_stage.py", script_args, task_id=task_id)
+    except KeyboardInterrupt:
+        print(f"\n中断信号收到，正在取消服务端口型任务 {task_id}...")
+        try:
+            client.cancel(task_id)
+            print("  服务端任务已请求取消")
+        except Exception as e:
+            print(f"  [警告] 取消请求失败: {e}")
+        raise
+    final_status = _lipsync_wait(client, task_id)
+    return_code = final_status.get("return_code")
+    if final_status.get("status") != "done" or \
+            (return_code is not None and return_code != 0):
+        raise RuntimeError(
+            f"{label}未成功（status={final_status.get('status')}, "
+            f"return_code={return_code}）"
+        )
+
+
+def _lipsync_try_download(client, task_id: str, remote_path: str,
+                          local_path: Path) -> bool:
+    """尽力下载报告类文件；成功返回 True，失败仅告警（不影响产物交付与失败归类）。
+
+    成功与失败分支都调用：TBDub 判「无合格说话区间」等情形只有报告里的拒因。
+    返回值供失败路径清理决策：报告已下载到本地才允许删远端份。
+    """
+    try:
+        client.download(task_id, remote_path, local_path=local_path)
+        print(f"  质量报告已保存: {local_path.name}")
+        return True
     except Exception as e:
-        print(f"  [警告] 质量报告下载失败（不影响口型成片）: {e}")
-        return None
+        print(f"  [警告] 质量报告下载失败（不影响口型产物）: {e}")
+        return False
+
+
+def _lipsync_download(client, task_id: str, remote_path: str,
+                      local_path: Path) -> None:
+    """口型产物原子下载：先落 `.part` 临时名，成功后 rename 到最终路径。
+
+    remote_client.download 直写最终路径，流中断会留半截文件——片段/计划的
+    幂等体系只看 mtime，半截文件会被误判已生成，因此 lipsync 产物
+    类下载（plan / 口型片段）统一走本包装；报告类尽力下载不在此列。
+    """
+    part_path = local_path.with_name(local_path.name + '.part')
+    try:
+        client.download(task_id, remote_path, local_path=part_path)
+        part_path.replace(local_path)
+    finally:
+        # replace 成功后 part 已不存在；失败/中断时清掉半截临时件
+        if part_path.exists():
+            try:
+                part_path.unlink()
+            except OSError:
+                pass
+
+
+def _lipsync_remote_rel(dest_dir: str, *parts: str) -> str:
+    """服务端 workspace 相对路径：{dest_dir}/segments/... 拼接。"""
+    return "/".join([dest_dir, "segments", *parts])
+
+
+def _lipsync_prepare_plan(client, task_id: str, dest_dir: str,
+                          video_path: Path, segments_dir: Path,
+                          use_gpu: bool) -> tuple[dict, list[dict]]:
+    """4a：归属计划就绪（合法复用 / 陈旧重分析），返回 (plan, spans)。
+
+    plan 陈旧判定（由本侧判定，TBDub 不负责）：压缩视频 md5 +
+    ASR 句窗指纹 与存档 sidecar 比对，任一不符即重跑 analyze；重分析后
+    span 序号全部重派生，旧切片与片段全量作废。
+    """
+    windows, warnings = lsu.parse_asr_windows(segments_dir / ASR_DIRNAME)
+    for w in warnings:
+        print(f"  [警告] ASR 句窗解析: {w}")
+    if not windows:
+        raise RuntimeError("ASR 句窗为空（segments/ASR 无有效 txt），无法口型分析")
+
+    plan_file = lsu.plan_path(segments_dir)
+    plan, plan_err = lsu.load_plan(plan_file)
+    if plan is None:
+        print(f"  归属计划不可用: {plan_err}")
+    meta = lsu.load_plan_meta(lsu.plan_meta_path(segments_dir))
+
+    compressed_path = build_compressed_upload_path(video_path)
+    if not compressed_path.exists() or \
+            compressed_path.stat().st_mtime < video_path.stat().st_mtime:
+        # 原视频同名替换后压缩件重生成（mtime 口径与 HD 切片一致）——
+        # 旧压缩件贴新视频会让 md5 陈旧判据失真
+        print(f"压缩视频缺失或旧于原视频，现场压缩: {compressed_path.name}...")
+        compress_video_for_upload(video_path, compressed_path, use_gpu=use_gpu)
+    compressed_md5 = lsu.compute_file_md5(compressed_path)
+
+    reason = lsu.plan_staleness_reason(
+        plan, meta, compressed_md5, lsu.asr_windows_fingerprint(windows))
+    if reason is None:
+        # plan 合法复用（原声未变 ⇒ 归属不重算）：
+        # 刷新服务端 plan 副本供 generate 使用（幂等，同内容覆盖）
+        client.upload(plan_file, task_id=task_id,
+                      dest_path=_lipsync_remote_rel(
+                          dest_dir, lsu.LIPSYNC_DIRNAME, lsu.PLAN_FILENAME))
+        return plan, plan["spans"]
+
+    print(f"归属计划需重新分析（{reason}）: {video_path.name}")
+    remote_video = f"{dest_dir}/{video_path.name}"
+    remote_report = _lipsync_remote_rel(
+        dest_dir, lsu.LIPSYNC_DIRNAME, lsu.PLAN_REPORT_FILENAME)
+    print(f"上传压缩视频做口型分析: {compressed_path.name}...")
+    client.upload(compressed_path, task_id=task_id, dest_path=remote_video)
+    print(f"远程口型分析: {video_path.name}（归属链，GPU，约 1× 视频时长）...")
+    try:
+        _lipsync_run_script(client, task_id, ["analyze", remote_video], "口型分析")
+    except Exception:
+        _lipsync_try_download(client, task_id, remote_report,
+                              lsu.plan_report_path(segments_dir))
+        raise
+    # 先删旧 span 产物、全部删净才落新 plan/meta（顺序不能倒置）：任一
+    # 删除失败按分析失败上抛、meta 不落——本地仍保持旧 plan + 旧 sidecar，
+    # 原始失效原因继续成立，下轮自动重删重分析，杜绝「plan/meta 已更新而
+    # 旧片段残留」被片段级幂等静默复用错位旧片段
+    deleted, undeleted = lsu.delete_all_span_artifacts(segments_dir)
+    if deleted:
+        print(f"  旧口型切片/片段已作废 {len(deleted)} 个（plan 重分析，span 重派生）")
+    if undeleted:
+        preview = "、".join(f.name for f in undeleted[:10])
+        if len(undeleted) > 10:
+            preview = f"{preview} 等 {len(undeleted)} 个"
+        raise RuntimeError(
+            f"旧口型切片/片段删除失败 {len(undeleted)} 个"
+            f"（本轮跳过、meta 未写入，下轮重删）: {preview}")
+
+    _lipsync_download(client, task_id, _lipsync_remote_rel(
+        dest_dir, lsu.LIPSYNC_DIRNAME, lsu.PLAN_FILENAME), local_path=plan_file)
+    print(f"  归属计划已保存: {plan_file}")
+    _lipsync_try_download(client, task_id, remote_report,
+                          lsu.plan_report_path(segments_dir))
+    lsu.write_plan_meta(lsu.plan_meta_path(segments_dir), compressed_path,
+                        windows)
+
+    plan, plan_err = lsu.load_plan(plan_file)
+    if plan is None:
+        raise RuntimeError(f"重新分析后 plan 仍不可读: {plan_err}")
+    return plan, plan["spans"]
+
+
+def _lipsync_cleanup_server_span(client, task_id: str, dest_dir: str,
+                                 lang_dir_name: str, hd_slice: Path,
+                                 clip_path: Path, *,
+                                 keep_report: bool = False) -> None:
+    """尽力删除服务端 span 临时件（归档瘦身；失败仅告警）。
+
+    keep_report=True 时保留远端生成报告——本地未下载到拒因时不清除
+    （失败路径的拒因不能被清理动作抹掉）。
+    """
+    remote_files = [
+        _lipsync_remote_rel(dest_dir, lsu.LIPSYNC_DIRNAME, hd_slice.name),
+        _lipsync_remote_rel(dest_dir, lang_dir_name, lsu.LIPSYNC_DIRNAME,
+                            clip_path.name),
+    ]
+    if not keep_report:
+        remote_files.append(_lipsync_remote_rel(
+            dest_dir, lang_dir_name, lsu.LIPSYNC_DIRNAME,
+            clip_path.name + ".report.md"))
+    try:
+        client.delete_files(task_id, remote_files)
+    except Exception as e:
+        print(f"  [警告] 服务端临时文件删除失败: {e}")
+
+
+def _lipsync_generate_span(client, task_id: str, dest_dir: str, span: dict,
+                           lang_dir_name: str, hd_slice: Path, clip_path: Path,
+                           *, keep_server_files: bool) -> None:
+    """单次 span 生成：上传 HD 片段 → 远程 generate → 下载片段与报告 → 瘦身。
+
+    服务端取该语言 TTS 分句（音频零上传；分轨按句传递）；出口帧数复核是
+    TBDub 段级帧账的客户端侧保险。
+    """
+    idx = span["index"]
+    remote_hd = _lipsync_remote_rel(dest_dir, lsu.LIPSYNC_DIRNAME, hd_slice.name)
+    remote_plan = _lipsync_remote_rel(dest_dir, lsu.LIPSYNC_DIRNAME,
+                                      lsu.PLAN_FILENAME)
+    remote_clip = _lipsync_remote_rel(dest_dir, lang_dir_name, lsu.LIPSYNC_DIRNAME,
+                                      clip_path.name)
+
+    client.upload(hd_slice, task_id=task_id, dest_path=remote_hd)
+    print(f"  远程生成口型片段 span{idx:02d}（GPU 串行）...")
+    _lipsync_run_script(
+        client, task_id,
+        ["generate", remote_hd, remote_plan, str(idx), lang_dir_name, remote_clip],
+        f"口型片段 span{idx:02d} ")
+    _lipsync_download(client, task_id, remote_clip, local_path=clip_path)
+    report_ok = _lipsync_try_download(client, task_id, remote_clip + ".report.md",
+                                      lsu.span_report_path(clip_path))
+
+    n_frames = lsu.count_video_frames(clip_path)
+    if n_frames != span["n_frames"]:
+        try:
+            clip_path.unlink()
+        except OSError:
+            pass
+        raise RuntimeError(
+            f"口型片段帧数 {n_frames} != plan 声明 {span['n_frames']}")
+    print(f"  口型片段已保存: {clip_path.name}（{n_frames} 帧）")
+
+    # 归档瘦身：删服务端 HD 片段与产物；plan 与分析报告留档（供后续 span 与
+    # 追溯）；生成报告已下载到本地才删远端份，未下载到则保留（拒因排查依据）
+    if not keep_server_files:
+        remote_files = [remote_hd, remote_clip]
+        if report_ok:
+            remote_files.append(remote_clip + ".report.md")
+        try:
+            client.delete_files(task_id, remote_files)
+        except Exception as e:
+            print(f"  [警告] 服务端临时文件删除失败: {e}")
+
+
+def _lipsync_process_language(client, task_id: str, dest_dir: str,
+                              video_path: Path, segments_dir: Path,
+                              plan: dict, spans: list[dict], code: str,
+                              lang_dir_name: str, out_video: Path,
+                              lipsync_out: Path, final_audio: Path, *,
+                              target_wh: tuple[int, int],
+                              logo_png: Path | None, logo_corner: str,
+                              logo_hold: float, logo_fade: float,
+                              logo_rest: float, logo_pop: bool,
+                              keep_server_files: bool,
+                              use_gpu: bool) -> tuple[int, int, int]:
+    """4b 逐 span 生成 + 4c 装配，返回 (生成数, 幂等跳过数, 失败数)。
+
+    失败 span 重试一次后仍失败 → 该 span 保留原画面（装配按未覆盖区处理）；
+    Ctrl+C 原样上抛。
+    """
+    lang_segments = segments_dir / lang_dir_name
+    gen = skipped_n = failed_n = 0
+    covered: list[tuple[dict, Path]] = []
+
+    # 原片尺寸探测一次：切片缩放仅当交付分辨率 != 原片尺寸时注入
+    try:
+        orig_info = lsu.probe_video_stream(video_path)
+        orig_dims = (orig_info['width'], orig_info['height'])
+    except Exception as e:
+        print(f"[警告] 原片尺寸探测失败，HD 切片按交付分辨率缩放: {e}")
+        orig_dims = None
+    slice_scale_wh = target_wh if orig_dims != target_wh else None
+
+    for span in spans:
+        idx = span["index"]
+        hd_slice = lsu.hd_slice_path(segments_dir, video_path.stem, idx)
+        clip = lsu.span_clip_path(segments_dir, lang_dir_name, out_video.stem, idx)
+
+        # 片段级幂等：片段新于其 HD 切片与该 span 全部 TTS
+        # 分句、且实际帧数与 plan 声明一致且分辨率 == 交付分辨率
+        # （防半截/损坏/异分辨率缓存被 mtime 误判）即跳过；
+        # 缺失/过期/帧数或分辨率不符 → 重做
+        if clip.exists() and hd_slice.exists():
+            tts_files = [lang_segments / f"{s}.mp3" for s in span["stems"]]
+            if tts_files and all(t.exists() for t in tts_files) and \
+                    clip.stat().st_mtime > hd_slice.stat().st_mtime and \
+                    clip.stat().st_mtime > max(t.stat().st_mtime for t in tts_files):
+                try:
+                    clip_info = lsu.probe_video_stream(clip)
+                    if clip_info['nb_frames'] > 0:
+                        frames = clip_info['nb_frames']
+                    else:
+                        frames = lsu.count_video_frames(clip)
+                    dims_ok = (clip_info['width'],
+                               clip_info['height']) == target_wh
+                    frames_ok = frames == span["n_frames"] and dims_ok
+                except Exception:
+                    frames_ok = False  # 探测失败（文件损坏等）视为缺失重做
+                if frames_ok:
+                    skipped_n += 1
+                    covered.append((span, clip))
+                    continue
+                print(f"  [提示] 缓存片段帧数/分辨率与 plan/交付分辨率不符，"
+                      f"重新生成: {clip.name}")
+
+        for attempt in (1, 2):  # 失败重试一次
+            try:
+                slice_stale = not hd_slice.exists() or \
+                    hd_slice.stat().st_mtime < video_path.stat().st_mtime
+                if not slice_stale:
+                    try:
+                        hd_info = lsu.probe_video_stream(hd_slice)
+                        slice_stale = \
+                            (hd_info['width'],
+                             hd_info['height']) != target_wh
+                    except Exception:
+                        slice_stale = True  # 探测失败视同不符重切
+                if slice_stale:
+                    print(f"  切 HD 片段 {hd_slice.name}"
+                          f"（{span['n_frames']} 帧钉死）...")
+                    lsu.cut_hd_slice(video_path, span["t0"], span["n_frames"],
+                                     hd_slice, scale_wh=slice_scale_wh)
+                if attempt == 2:
+                    print(f"  [重试] span{idx:02d} 第 2 次尝试...")
+                _lipsync_generate_span(
+                    client, task_id, dest_dir, span, lang_dir_name, hd_slice,
+                    clip, keep_server_files=keep_server_files)
+                gen += 1
+                covered.append((span, clip))
+                break
+            except KeyboardInterrupt:
+                raise
+            except Exception as e:
+                if attempt == 2:
+                    print(f"[警告] 口型片段失败 span{idx:02d}（{e}）"
+                          f"——装配时保留原画面")
+                    failed_n += 1
+                    if not keep_server_files:
+                        # 失败路径先尽力下载生成报告（显式失败必须可见，
+                        # 拒因只在报告里）：下载成功才允许清理远端
+                        # 报告，未下载到则保留
+                        report_ok = _lipsync_try_download(
+                            client, task_id,
+                            _lipsync_remote_rel(
+                                dest_dir, lang_dir_name, lsu.LIPSYNC_DIRNAME,
+                                clip.name + ".report.md"),
+                            lsu.span_report_path(clip))
+                        _lipsync_cleanup_server_span(
+                            client, task_id, dest_dir, lang_dir_name, hd_slice,
+                            clip, keep_report=not report_ok)
+                else:
+                    print(f"  [提示] span{idx:02d} 第 1 次尝试失败（{e}），重试一次")
+
+    # ── 4c 装配（客户端装配，音轨永不拼接）─────────
+    if not covered:
+        if failed_n:
+            print(f"[警告] 全部口型片段生成失败，跳过装配（保留旧产物/原画面）")
+        return gen, skipped_n, failed_n
+
+    n_total = (plan.get("analysis") or {}).get("n_total_frames")
+    if not isinstance(n_total, int) or n_total <= 0:
+        print("[警告] plan 缺少总帧数（analysis.n_total_frames），跳过装配")
+        return gen, skipped_n, failed_n
+
+    # 装配幂等：产物新于 plan + 全部片段 + final.mp3 + 原视频
+    # （+ logo 资产文件）且分辨率 == 交付分辨率即跳过
+    if lipsync_out.exists():
+        ref_files = [lsu.plan_path(segments_dir), video_path, final_audio,
+                     logo_png] + [c for _, c in covered]
+        ref_files = [f for f in ref_files if f is not None and f.exists()]
+        if lipsync_out.stat().st_mtime > max(
+                f.stat().st_mtime for f in ref_files):
+            try:
+                out_info = lsu.probe_video_stream(lipsync_out)
+                dims_ok = (out_info['width'], out_info['height']) == target_wh
+            except Exception:
+                dims_ok = False  # 探测失败视同不符重装配
+            if dims_ok:
+                print(f"  装配产物已新于全部输入且分辨率一致，跳过: "
+                      f"{lipsync_out.name}")
+                return gen, skipped_n, failed_n
+            print(f"  [提示] 装配产物分辨率与交付分辨率不符，重新装配: "
+                  f"{lipsync_out.name}")
+
+    span_clips = [c for _, c in covered]
+    span_frames = [(s["f0"], s["f1"]) for s, _ in covered]
+    for attempt in (1, 2):  # 装配失败重试一次，仍失败保留旧产物
+        print(f"  装配口型成片: {lipsync_out.name}"
+              f"（{len(span_clips)}/{len(spans)} span 覆盖，单次 ffmpeg）...")
+        reason = lsu.assemble_lipsync_video(
+            video_path, final_audio, span_clips, span_frames, n_total,
+            lipsync_out,
+            target_wh=target_wh,
+            logo_png=logo_png, logo_corner=logo_corner, logo_hold=logo_hold,
+            logo_fade=logo_fade, logo_rest=logo_rest, logo_pop=logo_pop,
+            use_gpu=use_gpu)
+        if reason is None:
+            print(f"  口型成片已保存: {lipsync_out}")
+            return gen, skipped_n, failed_n
+        print(f"  [装配失败·第 {attempt} 次] {reason}")
+    print(f"[警告] 装配两次失败，保留旧产物: {lipsync_out.name}")
+    return gen, skipped_n, failed_n + 1
 
 
 def _run_lipsync_stage(
@@ -109,16 +505,25 @@ def _run_lipsync_stage(
     skipped_videos: list[Path],
     target_codes: list[str],
     server_url: str,
+    *,
     task_id_dir: Path | None = None,
-    lipsync_speak_thresh: float | None = None,
     keep_server_files: bool = False,
+    lipsync_full_rerun: bool = False,
+    lipsync_full_res: bool = False,
+    logo_png: Path | None = None,
+    logo_corner: str = "auto",
+    logo_hold: float = 60.0,
+    logo_fade: float = 1.0,
+    logo_rest: float = 2.0,
+    logo_pop: bool = True,
+    use_gpu: bool = False,
 ) -> None:
-    """Step 4：逐视频逐语言上传成片做远程口型对齐，下载 `_lipsync` 成片与报告。
+    """Step 4：两阶段口型对齐编排。
 
-    失败一律「警告并继续」（单个视频/语言失败不影响其余，也不向上抛），
-    已合成的翻译成片照常交付；结束时打印成功/跳过/失败汇总。
-    Ctrl+C 例外：通知服务端取消后原样上抛（由外层统一走 130 退出链路），
-    否则会在节点上留下占 GPU 的孤儿任务（300s 视频最长约 50 分钟）。
+    4a 分析（语言无关，一次/任务）→ 4b 逐 span 逐语言生成（GPU 串行）→
+    4c 客户端装配。失败一律「警告并继续」（翻译成片照常交付），
+    结束时打印成功/跳过/失败汇总；Ctrl+C 例外：通知服务端取消后原样上抛
+    （由外层统一走 130 退出链路）。
     """
     from audio_translate import _compute_dest_dir, _load_task_id
     from remote_client import RemoteScriptClient
@@ -139,93 +544,112 @@ def _run_lipsync_stage(
             skipped += 1
             continue
         dest_dir = _compute_dest_dir(video_path)
+        segments_dir = build_segments_dir(video_path)
+        label = video_path.name
 
+        # 交付分辨率（宪法原则 2）：每视频探测原片尺寸一次 → 目标交付尺寸
+        try:
+            dims_info = lsu.probe_video_stream(video_path)
+            orig_dims = (dims_info['width'], dims_info['height'])
+        except Exception as e:
+            print(f"[警告] 原片尺寸探测失败，跳过口型对齐 {label}: {e}")
+            skipped += 1
+            continue
+        target_wh = lsu.resolve_lipsync_dims(*orig_dims,
+                                             full_res=lipsync_full_res)
+        if target_wh != orig_dims:
+            print(f"[lipsync] 交付分辨率 {target_wh[0]}x{target_wh[1]}"
+                  f"（原 {orig_dims[0]}x{orig_dims[1]}，默认长边 ≤1920；"
+                  f"--lipsync-full-res 保留原分辨率）")
+
+        # ── 4a 归属计划（语言无关）─────────────────────────
+        try:
+            plan, spans = _lipsync_prepare_plan(
+                client, task_id, dest_dir, video_path, segments_dir, use_gpu)
+        except KeyboardInterrupt:
+            raise
+        except Exception as e:
+            # 文案覆盖 4a 全过程（远程分析 / 旧 span 产物删净 / plan 存档），
+            # 不只「分析」本身（删除失败也走本分支）
+            print(f"[警告] 口型计划就绪失败（分析/旧产物清理）{label}: {e}，跳过并继续")
+            failures.append((label, f"prepare_plan: {e}"))
+            continue
+
+        if not spans:
+            print(f"[提示] {label}: 分析判定无驱动区间（全部句未归属或无生成"
+                  f"区间），口型阶段跳过——翻译成片原样交付")
+            # 旧 _lipsync 成片滞留显式警示（口型阶段不删任何成片，仅提示
+            # 陈旧；清理走手动删除或 -n 新任务）
+            for code in target_codes:
+                out_video = build_translated_output_path(video_path, video_path, code)
+                stale = build_lipsync_output_path(out_video)
+                if stale.exists():
+                    print(f"[警告] 旧口型成片已陈旧（当前无驱动区间）: {stale.name}"
+                          f"——请手动删除或用 -n 新任务清理")
+            skipped += 1
+            continue
+
+        # 手动全量重做出口：删全部切片/片段/装配产物强制重做
+        # （plan 合法则复用，不重跑分析）
+        if lipsync_full_rerun:
+            deleted, undeleted = lsu.delete_all_span_artifacts(segments_dir)
+            if deleted:
+                print(f"[lipsync-full-rerun] 已删除 {len(deleted)} 个"
+                      f"口型切片/片段")
+            if undeleted:
+                print(f"[警告] [lipsync-full-rerun] {len(undeleted)} 个口型切片/"
+                      f"片段未能删除（如被占用），其中 HD 切片缺失的 span "
+                      f"将按需重切重生成: "
+                      + "、".join(f.name for f in undeleted[:10]))
+            for code in target_codes:
+                out_video = build_translated_output_path(video_path, video_path,
+                                                         code)
+                product = build_lipsync_output_path(out_video)
+                if product.exists():
+                    try:
+                        product.unlink()
+                        print(f"[lipsync-full-rerun] 已删除装配产物: {product.name}")
+                    except OSError as e:
+                        print(f"[警告] 无法删除 {product.name}: {e}")
+
+        # ── 4b/4c 逐语言（分析一次，逐语言生成与装配）───────
         for code in target_codes:
             out_video = build_translated_output_path(video_path, video_path, code)
-            label = f"{out_video.name}"
             if not out_video.exists():
+                print(f"[警告] 翻译成片不存在，跳过该语言口型: {out_video.name}")
                 skipped += 1
                 continue
-
-            lipsync_path = build_lipsync_output_path(out_video)
-            if lipsync_path.exists() and \
-                    lipsync_path.stat().st_mtime > out_video.stat().st_mtime:
-                print(f"口型成片已存在且新于翻译成片，跳过: {lipsync_path.name}")
-                skipped += 1
+            lang_dir_name = get_language_dir_name(code)
+            final_audio = segments_dir / lang_dir_name / FINAL_AUDIO_FILENAME
+            if not final_audio.exists():
+                print(f"[警告] 最终音频缺失，跳过该语言口型: {final_audio}")
+                failures.append((f"{label} ({code})", "final.mp3 缺失"))
                 continue
-
-            remote_out = f"{dest_dir}/{out_video.name}"
-            remote_lipsync = f"{dest_dir}/{lipsync_path.name}"
-            remote_report = f"{dest_dir}/{lipsync_path.stem}.report.md"
+            lipsync_out = build_lipsync_output_path(out_video)
 
             try:
-                print(f"上传成片做口型对齐: {label}...")
-                client.upload(out_video, task_id=task_id, dest_path=remote_out)
-
-                remote_args = [remote_out, remote_lipsync]
-                if lipsync_speak_thresh is not None:
-                    remote_args.extend(["--speak-thresh", str(lipsync_speak_thresh)])
-
-                print(f"远程口型对齐: {label}（约 10× 视频时长）...")
-                client.run("lipsync_stage.py", remote_args, task_id=task_id)
-
-                last_line = 0
-
-                def on_progress(status_info):
-                    """增量日志回调：照抄 audio_translate.py 的 stdout 打印口径。"""
-                    nonlocal last_line
-                    stdout = status_info.get("stdout", "")
-                    if stdout:
-                        print(stdout, end='', flush=True)
-                    last_line = status_info.get("total_lines", last_line)
-
-                try:
-                    final_status = client.wait(
-                        task_id, poll_interval=2.0, on_progress=on_progress,
-                    )
-                except KeyboardInterrupt:
-                    # 通知服务端取消（尽力），否则节点上留占 GPU 的孤儿任务
-                    print(f"\n中断信号收到，正在取消服务端口型任务 {task_id}...")
-                    try:
-                        client.cancel(task_id)
-                        print("  服务端任务已请求取消")
-                    except Exception as e:
-                        print(f"  [警告] 取消请求失败: {e}")
-                    print(f"  task_id={task_id} 已保存，重跑可恢复。")
-                    raise
-
-                return_code = final_status.get("return_code")
-                if final_status.get("status") != "done" or \
-                        (return_code is not None and return_code != 0):
-                    # 失败分支也尽力取报告：拒因只在报告里（如无合格说话区间）
-                    _download_lipsync_report(
-                        client, task_id, remote_report, lipsync_path)
-                    raise RuntimeError(
-                        f"口型对齐未成功（status={final_status.get('status')}, "
-                        f"return_code={return_code}）"
-                    )
-
-                client.download(task_id, remote_lipsync, local_path=lipsync_path)
-                print(f"  口型成片已保存: {lipsync_path}")
-                _download_lipsync_report(
-                    client, task_id, remote_report, lipsync_path)
-
-                succeeded.append(label)
-
-                # 归档瘦身：删除 workspace 里的上传成片与产物（含报告）；
-                # -k 调试模式（保留服务端文件）下不动，便于排查
-                if not keep_server_files:
-                    try:
-                        client.delete_files(
-                            task_id,
-                            [remote_out, remote_lipsync, remote_report],
-                        )
-                    except Exception as e:
-                        print(f"  [警告] 服务端临时文件删除失败: {e}")
-
+                gen, skip_n, fail_n = _lipsync_process_language(
+                    client, task_id, dest_dir, video_path, segments_dir, plan,
+                    spans, code, lang_dir_name, out_video, lipsync_out,
+                    final_audio, target_wh=target_wh,
+                    logo_png=logo_png, logo_corner=logo_corner,
+                    logo_hold=logo_hold, logo_fade=logo_fade,
+                    logo_rest=logo_rest, logo_pop=logo_pop,
+                    keep_server_files=keep_server_files, use_gpu=use_gpu)
+            except KeyboardInterrupt:
+                raise
             except Exception as e:
-                print(f"[警告] 对口型失败 {video_path.name} ({code}): {e}，跳过并继续")
-                failures.append((f"{video_path.name} ({code})", str(e)))
+                print(f"[警告] 对口型失败 {label} ({code}): {e}，跳过并继续")
+                failures.append((f"{label} ({code})", str(e)))
+                continue
+
+            entry = f"{label} ({code}): 生成 {gen} / 幂等跳过 {skip_n} / 失败 {fail_n}"
+            if fail_n:
+                failures.append((f"{label} ({code})",
+                                 f"{fail_n} 个 span/装配失败（失败 span 保留原画面）"))
+            else:
+                succeeded.append(entry)
+            print(f"  [{entry}]")
 
     print(f"--- 口型对齐汇总: 成功 {len(succeeded)} / 跳过 {skipped} / "
           f"失败 {len(failures)} ---")
@@ -277,6 +701,20 @@ def _archive_task_after_pipeline(
         print(f"服务端本地文件已保留，不影响已下载的翻译结果。")
 
 
+def _should_delete_translated_video(detail: dict | None,
+                                    lang_dir_name: str) -> bool:
+    """Step 2 编辑重跑成片删除判定（语言感知）。
+
+    detail 缺失（仅有上传/删除动作、无句级变更日志，如改翻译字幕只动时间戳）
+    按「无句级变更」处理——不删成片，final.mp3 重混后由 Step 3 的 mtime
+    检查自动重合成。
+    """
+    detail = detail or {}
+    if detail.get('asr_level'):
+        return True  # ASR 级变更 = 全语言
+    return bool(detail.get('lang_changed_stems', {}).get(lang_dir_name))
+
+
 # ============================================================
 # 主流程
 # ============================================================
@@ -307,7 +745,8 @@ def process_video_pipeline(
     asr_reselect: bool = True,
     final_lufs: float = FINAL_AUDIO_LUFS,
     lipsync: bool = False,
-    lipsync_speak_thresh: float | None = None,
+    lipsync_full_rerun: bool = False,
+    lipsync_full_res: bool = False,
     burn_logo: bool = True,
     burn_logo_corner: str = "auto",
     burn_logo_hold: float = 60.0,
@@ -323,16 +762,21 @@ def process_video_pipeline(
         - 客户端只需把 final.mp3 mux 进原视频即可
 
     上传策略：
-        - enable_visual_diarization=False（默认）：本地 ffmpeg 抽 mp3 -> 上传 mp3 给服务端，
-          节省上传带宽（mp3 体积 ~ mp4 视频流的 1/10）。
-        - enable_visual_diarization=True：本地压缩视频到 480p/25fps -> 上传压缩版给服务端，
-          供服务端在 diarization 阶段结合视觉信号辅助说话人切分。
+        - enable_visual_diarization=False 且 lipsync=False（默认）：本地 ffmpeg 抽 mp3
+          -> 上传 mp3 给服务端，节省上传带宽（mp3 体积 ~ mp4 视频流的 1/10）。
+        - enable_visual_diarization 或 lipsync 任一开启：本地压缩视频到 480p/25fps
+          -> 上传压缩版给服务端（原名上传，保持 stem 一致）。
+          -v 时供服务端在 diarization 阶段结合视觉信号辅助说话人切分；
+          --lipsync 时作音源 + 口型分析源（TBDub 归属链在压缩原始视频上跑）。
           压缩策略：短边 480px（与 S3FD minDetSize 对齐）、25fps、CRF 30，
           体积约为原版的 1/5~1/10。最终合成视频仍使用本地高清原版。
     """
     use_gpu = detect_gpu_available()
     gpu_status = "GPU 加速" if use_gpu else "CPU 模式"
-    upload_mode = "上传视频" if enable_visual_diarization else "上传音频"
+    # 上传路径选择：-v（视觉 diarization）或 --lipsync（口型分析）任一开启
+    # → 上传压缩视频；两者都不开 → 只传 mp3
+    upload_compressed_video = enable_visual_diarization or lipsync
+    upload_mode = "上传视频" if upload_compressed_video else "上传音频"
     _log(f"处理 {len(video_paths)} 个视频文件... ({upload_mode}; 音轨合并: {gpu_status})")
 
     target_codes = normalize_target_language_codes(targets)
@@ -378,6 +822,15 @@ def process_video_pipeline(
                     except OSError as e:
                         print(f"[警告] 无法删除 {out_video.name}: {e}")
 
+            # 口型产物一并删除（-n 新任务整体重来时连
+            # `_lipsync` 成片与计划一并删除；segments/ 内的口型工作目录
+            # （segments/lipsync/ 与各语言 segments/<lang>/lipsync/）随下方
+            # segments 整体删除覆盖，此处只清视频同目录的装配成片）
+            for f in lsu.delete_lipsync_products(
+                    video_path, target_codes,
+                    build_translated_output_path, build_lipsync_output_path):
+                print(f"[新任务] 删除口型产物: {f.name}")
+
             # 删除 segments 目录（ASR / TTS / 翻译等所有中间结果）
             segments_dir = build_segments_dir(video_path)
             if segments_dir.exists():
@@ -413,13 +866,19 @@ def process_video_pipeline(
             video_data[video_path] = {"upload": mp3_path}
             continue
 
-        if enable_visual_diarization:
+        if upload_compressed_video:
             # 压缩视频后上传（短边 480p / 25fps / CRF 30），节省上传带宽
-            # 最终合成视频仍使用本地高清原版（Step 3 中 mux 使用 video_path）
+            # -v：服务端 diarization 阶段结合视觉信号切分说话人；
+            # --lipsync：服务端只把压缩视频当音源 + 口型
+            # 分析源（TBDub analyze 在压缩原始视频上跑归属链）
+            # 最终合成视频仍使用本地高清原版（Step 3/4 中 mux/装配使用 video_path）
             compressed_path = build_compressed_upload_path(video_path)
-            if compressed_path.exists():
+            if compressed_path.exists() and \
+                    compressed_path.stat().st_mtime >= video_path.stat().st_mtime:
                 print(f"压缩视频已存在: {compressed_path.name}，跳过压缩。")
             else:
+                # 含「压缩件旧于原视频」场景：原视频同名替换后须重新压缩，
+                # 否则口型分析 md5 判据失真（与 Step 4 内同款口径）
                 try:
                     print(f"压缩视频到 480p: {video_path.name}...")
                     compress_video_for_upload(
@@ -432,7 +891,10 @@ def process_video_pipeline(
                     print(f"压缩视频失败 {video_path}: {e}，回退到上传原视频")
                     compressed_path = video_path
             video_data[video_path] = {"upload": compressed_path}
-            print(f"视觉 diarization 已启用，将上传压缩视频: {compressed_path.name}")
+            if enable_visual_diarization:
+                print(f"视觉 diarization 已启用，将上传压缩视频: {compressed_path.name}")
+            else:
+                print(f"口型对齐已启用，将上传压缩视频（音源 + 口型分析源）: {compressed_path.name}")
         else:
             # 默认行为：本地抽 mp3
             mp3_path = video_path.with_suffix(".mp3")
@@ -491,8 +953,11 @@ def process_video_pipeline(
         if extra_translation_guideline:
             audio_argv.extend(["--extra-translation-guideline", extra_translation_guideline])
 
-        if enable_visual_diarization:
-            audio_argv.append("--enable-visual-diarization")
+        if enable_visual_diarization or lipsync:
+            # -v：服务端开视觉 diarization；--lipsync-only：不开视觉
+            # diarization，压缩视频只作音源 + 口型分析源
+            if enable_visual_diarization:
+                audio_argv.append("--enable-visual-diarization")
             # 构建上传文件名映射：压缩视频用原文件名上传，保持服务端 stem 一致
             upload_as_map = {}
             for video_path, data in video_data.items():
@@ -542,21 +1007,29 @@ def process_video_pipeline(
             sys.argv = original_argv
 
         # 编辑重跑模式：仅在检测到变更时删除对应视频的已翻译输出，触发 Step 3 重新合成
+        # 成片删除语言感知：ASR 级变更 = 全语言；语言级句变更 =
+        # 只删该语言成片；纯混音变更（无句级变更）不删——final.mp3 重混后由
+        # Step 3 的 mtime 检查自动重合成
         if edit_rerun:
             import audio_translate as _at_module
             changed_dirs = _at_module.edit_rerun_had_changes
             if changed_dirs:
+                change_details = _at_module.edit_rerun_change_details
                 for video_path in video_data:
                     # dest_dir 与 audio_translate._compute_dest_dir 一致：父目录名
                     dest_dir = video_path.resolve().parent.name
                     if dest_dir not in changed_dirs:
                         continue
+                    detail = change_details.get(dest_dir)
                     for code in target_codes:
+                        if not _should_delete_translated_video(
+                                detail, get_language_dir_name(code)):
+                            continue  # 该语言无句级变更，成片不删（含 detail 缺失）
                         out_video = build_translated_output_path(video_path, video_path, code)
                         if out_video.exists():
                             try:
                                 out_video.unlink()
-                                print(f"[编辑重跑] 检测到变更，删除已翻译视频: {out_video.name}")
+                                print(f"[编辑重跑] 检测到句级变更，删除已翻译视频: {out_video.name}")
                             except OSError as e:
                                 print(f"[警告] 无法删除 {out_video.name}: {e}")
             else:
@@ -688,20 +1161,31 @@ def process_video_pipeline(
 
     _log(f"Step 3 完成，耗时 {_format_duration(time.perf_counter() - step_start)}")
 
-    # ── Step 4: 口型对齐（可选）──────────────────────────────
-    # 必须早于 US3 归档：口型阶段要复用服务端任务目录（上传成片 / 下载产物），
-    # 归档会把服务端本地文件清掉。失败一律警告并继续，翻译成片照常交付；
+    # ── Step 4: 口型对齐（可选，两阶段）──────────────────────
+    # 必须早于 US3 归档：口型阶段要复用服务端任务目录（上传压缩视频/HD 片段、
+    # 下载 plan 与口型产物），归档会把服务端本地文件清掉。失败一律警告并继续，
+    # 翻译成片照常交付（产物并存，口型失败不阻断）；
     # stop_after_translation 已在上方提前 return，不走本步。
     if lipsync:
         step_start = time.perf_counter()
-        _log("--- Step 4: 口型对齐（TBDub）---")
+        _log("--- Step 4: 口型对齐（TBDub 两阶段）---")
         try:
             _run_lipsync_stage(
                 video_data, skipped_videos, target_codes, server_url,
                 task_id_dir=task_id_dir,
-                lipsync_speak_thresh=lipsync_speak_thresh,
                 keep_server_files=keep_server_files,
+                lipsync_full_rerun=lipsync_full_rerun,
+                lipsync_full_res=lipsync_full_res,
+                logo_png=logo_png,
+                logo_corner=burn_logo_corner,
+                logo_hold=burn_logo_hold,
+                logo_fade=burn_logo_fade,
+                logo_rest=burn_logo_rest,
+                logo_pop=burn_logo_pop,
+                use_gpu=use_gpu,
             )
+        except KeyboardInterrupt:
+            raise
         except Exception as e:
             # 兜底：阶段级异常也不中断已完成的翻译成片交付
             print(f"[警告] 口型对齐阶段异常，已跳过: {e}")
@@ -807,17 +1291,23 @@ def main():
                    help='水印整片常亮（旧行为）：关闭 60s 循环与弹出动画；'
                         '避让选角仍生效。仅 --burn-logo 开启时生效。')
 
-    p.add_argument('--lipsync', action='store_true',
-                   help='翻译成片后追加口型对齐（TBDub）：上传成片到节点远程重绘嘴部，'
-                        '下载 <原名>_lipsync 成片与质量报告。成本约 10× 视频时长（3090 实测），'
-                        '默认关闭。单条视频上限 300s（超出该视频跳过口型，翻译成片不受影响）；'
-                        '失败只警告并继续，已合成的翻译成片照常交付。')
-    p.add_argument('--lipsync-speak-thresh', type=float, default=None,
-                   help='口型对齐的「是否说话」逐帧判定 logit 阈值（TBDub mask_speak_thresh）。'
-                        '缺省不传、跟随 TBDub 服务端默认（当前 0.0）。'
-                        '调高（0.5~1.5）判「说话」更严、听者误对齐更少，'
-                        '但句首句尾轻声帧可能保留原片出现瞬态不同步；'
-                        '调低（-1.0 附近）口型跟得更满、听者误对齐回升。')
+    p.add_argument('--lipsync', '-l', action='store_true',
+                   help='翻译成片后追加口型对齐（TBDub 两阶段：上传压缩视频远程分析归属 → '
+                        '逐 span 切 HD 片段远程生成口型片段 → 本地装配）。将自动上传压缩视频'
+                        '（480p/25fps，等同 -v 通道）；口型片段与装配成片'
+                        ' <原名>_translated_<语言>_lipsync.mp4 保存在本地，翻译成片不受影响。'
+                        '交付分辨率默认长边 ≤1920（1080p 等比缩小），需原始画质时加 '
+                        '--lipsync-full-res。'
+                        '单条视频分析上限 300s（超出该条跳过口型）；句级增量重跑，'
+                        '失败只警告并继续（失败 span 保留原画面）。默认关闭。')
+    p.add_argument('--lipsync-full-rerun', action='store_true',
+                   help='口型对齐全量重做：删除全部口型片段、HD 切片与装配成片后强制重做'
+                        '（归属计划仍合法时复用，不重跑分析）。'
+                        '仅 --lipsync 开启时生效。')
+    p.add_argument('--lipsync-full-res', action='store_true',
+                   help='口型对齐保留原分辨率（默认交付分辨率长边 ≤1920，1080p 等比缩小）；'
+                        '4K 等高分辨率素材生成内存开销大，仅确有原始画质需求时开启。'
+                        '仅 --lipsync 开启时生效。')
 
     # 连接目标：--local 直连本机服务端（调试用）；默认走云端调度器自动分配
     p.add_argument('--local', action='store_true',
@@ -902,7 +1392,8 @@ def main():
             asr_reselect=args.asr_reselect,
             final_lufs=args.final_lufs,
             lipsync=args.lipsync,
-            lipsync_speak_thresh=args.lipsync_speak_thresh,
+            lipsync_full_rerun=args.lipsync_full_rerun,
+            lipsync_full_res=args.lipsync_full_res,
             burn_logo=args.burn_logo,
             burn_logo_corner=args.burn_logo_corner,
             burn_logo_hold=999999.0 if args.burn_logo_static else 60.0,

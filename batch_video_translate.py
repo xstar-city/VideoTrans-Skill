@@ -342,15 +342,22 @@ def main():
                    help='水印整片常亮（旧行为）：关闭 60s 循环与弹出动画；'
                         '避让选角仍生效。仅 --burn-logo 开启时生效。')
 
-    p.add_argument('--lipsync', action='store_true',
-                   help='每个翻译成片后追加口型对齐（TBDub）：远程重绘嘴部，输出 <原名>_lipsync 成片与质量报告。'
-                        '成本约 10× 视频时长，默认关闭；单条视频上限 300s（超出跳过该条口型），'
+    p.add_argument('--lipsync', '-l', action='store_true',
+                   help='每个翻译成片后追加口型对齐（TBDub 两阶段：压缩视频远程分析 → '
+                        '逐 span HD 片段远程生成 → 本地装配），输出'
+                        ' <原名>_translated_<语言>_lipsync.mp4。将自动上传压缩视频（480p/25fps）。'
+                        '交付分辨率默认长边 ≤1920（1080p 等比缩小），需原始画质时加 '
+                        '--lipsync-full-res。'
+                        '单条视频分析上限 300s（超出跳过该条口型），'
                         '单条失败只警告并继续批量，结束时汇总失败清单，翻译成片照常交付。')
-    p.add_argument('--lipsync-speak-thresh', type=float, default=None,
-                   help='口型「是否说话」判定 logit 阈值（TBDub mask_speak_thresh）；'
-                        '缺省不传、跟随 TBDub 服务端默认（当前 0.0）。'
-                        '调高（0.5~1.5）更严格、听者误对齐更少但句首尾轻声帧可能不同步；'
-                        '调低（约 -1.0）口型更满、听者误对齐回升。')
+    p.add_argument('--lipsync-full-rerun', action='store_true',
+                   help='口型对齐全量重做：删除全部口型片段、HD 切片与装配成片后强制重做'
+                        '（归属计划仍合法时复用，不重跑分析）。'
+                        '仅 --lipsync 开启时生效。')
+    p.add_argument('--lipsync-full-res', action='store_true',
+                   help='口型对齐保留原分辨率（默认交付分辨率长边 ≤1920，1080p 等比缩小）；'
+                        '4K 等高分辨率素材生成内存开销大，仅确有原始画质需求时开启。'
+                        '仅 --lipsync 开启时生效。')
 
     # 连接目标：--local 直连本机服务端（调试用）；默认走云端调度器自动分配
     p.add_argument('--local', action='store_true',
@@ -457,7 +464,8 @@ def main():
             asr_reselect=args.asr_reselect,
             final_lufs=args.final_lufs,
             lipsync=args.lipsync,
-            lipsync_speak_thresh=args.lipsync_speak_thresh,
+            lipsync_full_rerun=args.lipsync_full_rerun,
+            lipsync_full_res=args.lipsync_full_res,
             burn_logo=args.burn_logo,
             burn_logo_corner=args.burn_logo_corner,
             burn_logo_hold=999999.0 if args.burn_logo_static else 60.0,
