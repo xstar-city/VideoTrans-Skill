@@ -7,7 +7,7 @@ logo_png 分支），本工具不改动那条管线，只用于给成品视频�
 
 --corner auto（默认）先视觉模型看抽帧选最空角（logo_vision_select，未配置
 网关或视觉失败自动回退统计），统计口径：无占用选 br（品牌默认位）、占用角
-对角优先。检测、位置与滤镜链逻辑抽在 Common.video_utils.logo_overlay 共享
+对角优先、四角全占回退最空角。检测、位置与滤镜链逻辑抽在 Common.video_utils.logo_overlay 共享
 模块（2026-11-14 品牌水印统一升级：mux 管线与本工具同一实现），本文件只保留
 CLI 编排。默认循环节奏：每周期起点弹出 0.4s → 常亮 60s → 淡出 1s →
 熄灭 2s → 淡入 1s（周期 64 秒）；--hold 取超大值（如 9999）即整片常亮。
@@ -41,6 +41,7 @@ from Common.video_utils.probe import (
     get_video_duration,
 )
 from logo_vision_select import select_logo_corner
+from client_env import load_client_env
 
 # 品牌默认水印资产（与 video_translate.py 的 BRAND_LOGO_PATH 同源，Tools/ 下多一级目录）
 BRAND_LOGO_PATH = Path(__file__).resolve().parent.parent / "assets" / "brand" / "videotrans_logo_white_shadow.png"
@@ -176,6 +177,9 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def main() -> None:
+    # 客户端 .env 网关配置注入（真实环境变量优先）；本工具独立入口，不经 video_translate
+    load_client_env()
+
     parser = _build_parser()
     args = parser.parse_args()
 

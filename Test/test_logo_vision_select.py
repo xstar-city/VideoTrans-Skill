@@ -215,6 +215,30 @@ class TestSelectLogoCorner(unittest.TestCase):
         self.assertEqual(result["corner"], "tl")
         self.assertEqual(result["vision_corner"], "tl")
 
+    def test_stat_guard_keeps_vision_least_corner_when_all_occupied(self):
+        """四角全占且视觉已选最空角 → 守卫不否决，保留视觉选择与模型理由。"""
+        poster, _ = _record_poster([_ok_response("tr", "四角均有内容，右上细节最少")])
+        result = select_logo_corner(
+            "fake.mp4", base_url="http://gw.test", api_key="k",
+            post_json=poster, frames_provider=self._fake_frames,
+            stat_scores={"tr": 0.0474, "tl": 0.0763, "bl": 0.2445, "br": 0.3367})
+        self.assertIsNotNone(result)
+        self.assertEqual(result["corner"], "tr")
+        self.assertEqual(result["vision_corner"], "tr")
+        self.assertEqual(result["reason"], "四角均有内容，右上细节最少")
+
+    def test_stat_guard_overrides_to_least_corner_when_all_occupied(self):
+        """四角全占但视觉选了非最空角 → 守卫改判占用最低角（最空角）。"""
+        poster, _ = _record_poster([_ok_response("br", "右下")])
+        result = select_logo_corner(
+            "fake.mp4", base_url="http://gw.test", api_key="k",
+            post_json=poster, frames_provider=self._fake_frames,
+            stat_scores={"tr": 0.0474, "tl": 0.0763, "bl": 0.2445, "br": 0.3367})
+        self.assertIsNotNone(result)
+        self.assertEqual(result["corner"], "tr")
+        self.assertEqual(result["vision_corner"], "br")
+        self.assertIn("撞常驻台标", result["reason"])
+
     def test_custom_models_order(self):
         """显式 models 列表按顺序使用（默认列表不受污染）。"""
         poster, calls = _record_poster([_ok_response("br")])
@@ -279,11 +303,11 @@ class TestPickCornerFromScores(unittest.TestCase):
             pick_corner_from_scores({"tr": 0.0068, "bl": 0.0047, "br": 0.03, "tl": 0.02}),
             "bl")
 
-    def test_all_occupied_returns_br(self):
-        """四角全占 → 回退 br。"""
+    def test_all_occupied_returns_least_occupied(self):
+        """四角全占 → 回退占用最低角（最空角），不再回退 br。"""
         self.assertEqual(
-            pick_corner_from_scores({"tr": 0.02, "bl": 0.02, "br": 0.02, "tl": 0.02}),
-            "br")
+            pick_corner_from_scores({"tr": 0.0474, "tl": 0.0763, "bl": 0.2445, "br": 0.3367}),
+            "tr")
 
 
 if __name__ == "__main__":

@@ -12,8 +12,9 @@ qwen3.8-omni-flash（最便宜首选）→ glm-5.3-flash（备选）。
 本地统计兜底）。
 
 统计硬守卫：视觉所选角的统计 score > 0.012（实测有常驻台标，模型可能
-看漏）→ 弃视觉选择，改用 pick_corner_from_scores 统计改判；vision_corner
-字段保留视觉原始选择。
+看漏）且该角不是最空角 → 弃视觉选择，改用 pick_corner_from_scores 统计
+改判；视觉已选最空角时保留视觉选择（四角全占时每个角都超阈值，不再一律
+否决视觉的最空选择）。vision_corner 字段保留视觉原始选择。
 
 入口 select_logo_corner 任何失败都不抛异常（返回 None）。
 """
@@ -48,6 +49,8 @@ _PROMPT_HEADER = (
     "候选角为 tr（右上）/br（右下）/bl（左下）/tl（左上）。"
     "约束：不得遮挡标题横幅或文字、人脸或主体人物、底部字幕区、已有台标水印；"
     "在满足约束的角里选画面元素最少、留白最多的角。"
+    "若四角均有内容（无完全空闲角），选文字/图案细节最少、最不遮挡主体人物的角；"
+    "底部全宽横幅通常最拥挤，优先避开底部两角。"
 )
 
 
@@ -219,17 +222,21 @@ def select_logo_corner(video_path, *, base_url=None, api_key=None, models=None,
                 last_err = f"{model}: 输出解析失败或 corner 非法"
                 continue
             vision_corner = parsed["corner"]
-            # 统计硬守卫：视觉所选角实测有常驻台标 → 弃视觉，统计改判
-            if stat_scores and stat_scores.get(vision_corner, 0.0) > CORNER_OCCUPY_SCORE:
-                corner = pick_corner_from_scores(stat_scores)
-                print(f"[logo选角] 视觉选 {vision_corner} 撞台标，统计改判 {corner}")
-                return {
-                    "corner": corner,
-                    "reason": f"视觉选 {vision_corner} 撞常驻台标，按像素统计改判",
-                    "model": model,
-                    "vision_corner": vision_corner,
-                    "stat_scores": stat_scores,
-                }
+            # 统计硬守卫：视觉所选角实测有常驻台标、且并非最空角 → 弃视觉，统计改判
+            # （四角全占时每个角都超阈值，视觉已选最空角则保留视觉选择）
+            if stat_scores:
+                least_corner = min(stat_scores, key=stat_scores.get)
+                if (stat_scores.get(vision_corner, 0.0) > CORNER_OCCUPY_SCORE
+                        and vision_corner != least_corner):
+                    corner = pick_corner_from_scores(stat_scores)
+                    print(f"[logo选角] 视觉选 {vision_corner} 撞台标且非最空角，统计改判 {corner}")
+                    return {
+                        "corner": corner,
+                        "reason": f"视觉选 {vision_corner} 撞常驻台标，按像素统计改判",
+                        "model": model,
+                        "vision_corner": vision_corner,
+                        "stat_scores": stat_scores,
+                    }
             print(f"[logo选角] 来源={model} corner={vision_corner} reason={parsed['reason']}")
             return {
                 "corner": vision_corner,

@@ -36,7 +36,11 @@
 每周期起点弹出 0.4s（30% → 117.5% → 100% 过冲回落）→ 常亮 60s → 淡出 1s → 熄灭 2s → 淡入 1s → 下一周期
 ```
 
-避让检测双层、视觉优先：视觉模型（默认 qwen3.8-omni-flash，备选 glm-5.3-flash）看 4 帧低清抽帧选「最空、不遮挡标题/人脸/字幕/台标」的角；网关经 NEWAPI_BASE_URL/NEWAPI_API_KEY 配置，未配置或调用/解析失败自动回退统计检测；视觉所选角统计检出常驻台标（占比>0.012）时按统计对角优先改判。统计检测（共享实现 `Common/video_utils/logo_overlay.py`，mux 管线与 Tools 工具同源）：在时长 12/38/64/88% 四个时点抽帧，逐像素「时序不变 ∧ 有字形边缘」判疑似台标，角区（宽 30% × 高 24%）内占比超阈值判该角被占用。选角规则（**对角优先**，默认位 2026-11-20 拍板）：无占用选 br（品牌默认位）；有占用按 score 从大到小遍历占用角、对角空闲即选定（如 tl 台标 → 对角 br）；对角全占回退优先级 [br, bl, tr, tl] 首个空角。原视频自带台标（如第三方素材的频道标）时水印自动换角，不叠上去；检测异常或依赖缺失时回退品牌默认位 br，不阻断合成。
+避让检测双层、视觉优先：视觉模型（默认 qwen3.8-omni-flash，备选 glm-5.3-flash）看 4 帧低清抽帧选「最空、不遮挡标题/人脸/字幕/台标」的角；网关经 NEWAPI_BASE_URL/NEWAPI_API_KEY 配置，未配置或调用/解析失败自动回退统计检测；视觉所选角统计检出常驻台标（占比>0.012）且非最空角时按统计对角优先改判（视觉已选最空角则保留）。统计检测（共享实现 `Common/video_utils/logo_overlay.py`，mux 管线与 Tools 工具同源）：在时长 12/38/64/88% 四个时点抽帧，逐像素「时序不变 ∧ 有字形边缘」判疑似台标，角区（宽 30% × 高 24%）内占比超阈值判该角被占用。选角规则（**对角优先**，默认位 2026-11-20 拍板）：无占用选 br（品牌默认位）；有占用按 score 从大到小遍历占用角、对角空闲即选定（如 tl 台标 → 对角 br）；对角全占回退优先级 [br, bl, tr, tl] 首个空角；四角全占回退占用最低角（最空角）。原视频自带台标（如第三方素材的频道标）时水印自动换角，不叠上去；检测异常或依赖缺失时回退品牌默认位 br，不阻断合成。
+
+## 网关配置（视觉选角）
+
+视觉选角的网关凭据放在客户端根目录 `.env`：`NEWAPI_BASE_URL` 与 `NEWAPI_API_KEY`。入口层（`video_translate.py` 模块级、`Tools/burn_logo.py` 的 main）经 `client_env.load_client_env()` 自动注入；真实环境变量优先于 .env（临时覆盖/CI 场景），`.env` 已被 .gitignore 排除、不入库。注入仅对「运行时读取」的环境变量生效（如上述两个网关变量）；import 期求值的键（`VT_SCHEDULER_URL` / `VT_SCHEDULER_TOKEN`，`remote_client` 模块级常量）不适用，勿写入 .env 期待生效。
 
 ## 开关用法
 
@@ -46,9 +50,6 @@
 python video_translate.py "1.mp4" -t en --no-burn-logo          # 完整模式：关闭水印
 python video_translate_basic.py "1.mp4" -t en --no-burn-logo    # 基本模式
 python batch_video_translate.py "E:\短剧\《逐玉》" -t en --no-burn-logo  # 批量模式
-
-python video_translate.py "1.mp4" -t en --burn-logo-corner tr   # 指定右上角（跳过检测）
-python video_translate.py "1.mp4" -t en --burn-logo-static      # 整片常亮（旧行为，无循环/弹出）
 ```
 
 ## 行为说明
