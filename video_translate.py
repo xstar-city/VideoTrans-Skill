@@ -12,8 +12,8 @@
       │           经 resolve_server 解析服务端地址，云端调度器/--local 均在此解析）
       ├── Step 3: mux_audio_into_video()         # 本地 ffmpeg（视频画面不做任何伸缩）
       │           # 默认打品牌水印：避让选角 + 60s 循环 + 弹出动画；--no-burn-logo 关闭、
-      │           # --burn-logo-corner 指定/避让选角、--burn-logo-static 旧行为整片常亮
-      └── Step 4: lipsync（可选，两阶段）—— 压缩视频远程分析（归属计划）→
+      │           # --burn-logo-corner 指定/避让选角、--burn-logo-static 旧行为整片常亮、--burn-logo-image 自定义图
+      └── Step 4: lipsync（可选）—— 压缩视频远程分析（归属计划）→
                   逐 span HD 片段远程生成口型片段 → 本地装配 _lipsync 成片
 
 依赖：
@@ -57,6 +57,10 @@ from Common.video_utils import (
 import lipsync_units as lsu
 from logo_vision_select import select_logo_corner
 from remote_client import resolve_server
+from client_env import load_client_env
+
+# 客户端 .env 网关配置注入（真实环境变量优先）；basic/batch 等入口经本模块导入自动生效
+load_client_env()
 
 
 # 品牌水印 logo 资产路径（默认水印图：透明底白标 + 描边 + 投影）
@@ -82,13 +86,14 @@ def _format_duration(seconds: float) -> str:
 
 
 def build_lipsync_output_path(out_video: Path) -> Path:
-    """构建口型对齐成片路径：在翻译成片 stem 后追加 `_lipsync`。
+    """构建口型成片路径：在翻译成片 stem 后追加 `_lipsync`，恒为 `.mp4`。
 
-    例如：1_translated_en.mp4 -> 1_translated_en_lipsync.mp4。
+    宪法原则 4 定名 `{stem}_translated_{lang}_lipsync.mp4`：装配成片由
+    本地 ffmpeg 按 `.mp4` 写出，非 mp4 源（.mkv / .mov）不再沿用源后缀。
     批量扫描无需新增排除标记——stem 已含 `_translated_`
     （Common.config.PIPELINE_DERIVED_STEM_MARKERS 覆盖）。
     """
-    return out_video.with_name(out_video.stem + "_lipsync" + out_video.suffix)
+    return out_video.with_name(out_video.stem + "_lipsync.mp4")
 
 
 def _lipsync_wait(client, task_id: str) -> dict:
@@ -149,7 +154,7 @@ def _lipsync_try_download(client, task_id: str, remote_path: str,
                           local_path: Path) -> bool:
     """尽力下载报告类文件；成功返回 True，失败仅告警（不影响产物交付与失败归类）。
 
-    成功与失败分支都调用：TBDub 判「无合格说话区间」等情形只有报告里的拒因。
+    成功与失败分支都调用：口型服务判「无合格说话区间」等情形只有报告里的拒因。
     返回值供失败路径清理决策：报告已下载到本地才允许删远端份。
     """
     try:
@@ -189,12 +194,14 @@ def _lipsync_remote_rel(dest_dir: str, *parts: str) -> str:
 
 def _lipsync_prepare_plan(client, task_id: str, dest_dir: str,
                           video_path: Path, segments_dir: Path,
-                          use_gpu: bool) -> tuple[dict, list[dict]]:
+                          use_gpu: bool, *,
+                          force_reanalyze: bool = False) -> tuple[dict, list[dict]]:
     """4a：归属计划就绪（合法复用 / 陈旧重分析），返回 (plan, spans)。
 
-    plan 陈旧判定（由本侧判定，TBDub 不负责）：压缩视频 md5 +
-    ASR 句窗指纹 与存档 sidecar 比对，任一不符即重跑 analyze；重分析后
-    span 序号全部重派生，旧切片与片段全量作废。
+    plan 陈旧判定（由本侧判定，口型服务不负责）：压缩视频 md5 +
+    ASR 句窗指纹 + 分析口径版本 与存档 sidecar 比对，任一不符即重跑
+    analyze；重分析后 span 序号全部重派生，旧切片与片段全量作废。
+    force_reanalyze=True（--lipsync-reanalyze）跳过复用判定强制重分析。
     """
     windows, warnings = lsu.parse_asr_windows(segments_dir / ASR_DIRNAME)
     for w in warnings:
@@ -217,8 +224,11 @@ def _lipsync_prepare_plan(client, task_id: str, dest_dir: str,
         compress_video_for_upload(video_path, compressed_path, use_gpu=use_gpu)
     compressed_md5 = lsu.compute_file_md5(compressed_path)
 
-    reason = lsu.plan_staleness_reason(
-        plan, meta, compressed_md5, lsu.asr_windows_fingerprint(windows))
+    if force_reanalyze:
+        reason = '--lipsync-reanalyze 手动重分析'
+    else:
+        reason = lsu.plan_staleness_reason(
+            plan, meta, compressed_md5, lsu.asr_windows_fingerprint(windows))
     if reason is None:
         # plan 合法复用（原声未变 ⇒ 归属不重算）：
         # 刷新服务端 plan 副本供 generate 使用（幂等，同内容覆盖）
@@ -299,7 +309,7 @@ def _lipsync_generate_span(client, task_id: str, dest_dir: str, span: dict,
     """单次 span 生成：上传 HD 片段 → 远程 generate → 下载片段与报告 → 瘦身。
 
     服务端取该语言 TTS 分句（音频零上传；分轨按句传递）；出口帧数复核是
-    TBDub 段级帧账的客户端侧保险。
+    口型服务段级帧账的客户端侧保险。
     """
     idx = span["index"]
     remote_hd = _lipsync_remote_rel(dest_dir, lsu.LIPSYNC_DIRNAME, hd_slice.name)
@@ -508,8 +518,8 @@ def _run_lipsync_stage(
     *,
     task_id_dir: Path | None = None,
     keep_server_files: bool = False,
-    lipsync_full_rerun: bool = False,
-    lipsync_full_res: bool = False,
+    lipsync_clear_cache: bool = False,
+    lipsync_reanalyze: bool = False,
     logo_png: Path | None = None,
     logo_corner: str = "auto",
     logo_hold: float = 60.0,
@@ -521,7 +531,8 @@ def _run_lipsync_stage(
     """Step 4：两阶段口型对齐编排。
 
     4a 分析（语言无关，一次/任务）→ 4b 逐 span 逐语言生成（GPU 串行）→
-    4c 客户端装配。失败一律「警告并继续」（翻译成片照常交付），
+    4c 客户端装配。lipsync_reanalyze=True 时 4a 跳过计划复用判定强制重分析。
+    失败一律「警告并继续」（翻译成片照常交付），
     结束时打印成功/跳过/失败汇总；Ctrl+C 例外：通知服务端取消后原样上抛
     （由外层统一走 130 退出链路）。
     """
@@ -555,17 +566,16 @@ def _run_lipsync_stage(
             print(f"[警告] 原片尺寸探测失败，跳过口型对齐 {label}: {e}")
             skipped += 1
             continue
-        target_wh = lsu.resolve_lipsync_dims(*orig_dims,
-                                             full_res=lipsync_full_res)
+        target_wh = lsu.resolve_lipsync_dims(*orig_dims)
         if target_wh != orig_dims:
             print(f"[lipsync] 交付分辨率 {target_wh[0]}x{target_wh[1]}"
-                  f"（原 {orig_dims[0]}x{orig_dims[1]}，默认长边 ≤1920；"
-                  f"--lipsync-full-res 保留原分辨率）")
+                  f"（原 {orig_dims[0]}x{orig_dims[1]}，长边 ≤1920）")
 
         # ── 4a 归属计划（语言无关）─────────────────────────
         try:
             plan, spans = _lipsync_prepare_plan(
-                client, task_id, dest_dir, video_path, segments_dir, use_gpu)
+                client, task_id, dest_dir, video_path, segments_dir, use_gpu,
+                force_reanalyze=lipsync_reanalyze)
         except KeyboardInterrupt:
             raise
         except Exception as e:
@@ -576,28 +586,33 @@ def _run_lipsync_stage(
             continue
 
         if not spans:
-            print(f"[提示] {label}: 分析判定无驱动区间（全部句未归属或无生成"
-                  f"区间），口型阶段跳过——翻译成片原样交付")
+            # 整个口型阶段未执行 = 显式失败：警告 + 指向分析报告 + 计入失败清单
+            report_rel = f"segments/{lsu.LIPSYNC_DIRNAME}/{lsu.PLAN_REPORT_FILENAME}"
+            print(f"[警告] {label}: 分析未得到任何驱动区间（全部句未归属或无"
+                  f"可生成区间），口型阶段未执行——翻译成片原样交付；"
+                  f"原因见 {report_rel}")
             # 旧 _lipsync 成片滞留显式警示（口型阶段不删任何成片，仅提示
             # 陈旧；清理走手动删除或 -n 新任务）
             for code in target_codes:
                 out_video = build_translated_output_path(video_path, video_path, code)
                 stale = build_lipsync_output_path(out_video)
                 if stale.exists():
-                    print(f"[警告] 旧口型成片已陈旧（当前无驱动区间）: {stale.name}"
-                          f"——请手动删除或用 -n 新任务清理")
-            skipped += 1
+                    print(f"[警告] 旧口型成片已陈旧（本次分析未得到驱动区间）: "
+                          f"{stale.name}——可用 --lipsync-reanalyze 重新分析，"
+                          f"或手动删除 / 用 -n 新任务清理")
+            failures.append((label, f"分析未得到驱动区间，口型阶段未执行"
+                                    f"（见 {report_rel}）"))
             continue
 
         # 手动全量重做出口：删全部切片/片段/装配产物强制重做
         # （plan 合法则复用，不重跑分析）
-        if lipsync_full_rerun:
+        if lipsync_clear_cache:
             deleted, undeleted = lsu.delete_all_span_artifacts(segments_dir)
             if deleted:
-                print(f"[lipsync-full-rerun] 已删除 {len(deleted)} 个"
+                print(f"[lipsync-clear-cache] 已删除 {len(deleted)} 个"
                       f"口型切片/片段")
             if undeleted:
-                print(f"[警告] [lipsync-full-rerun] {len(undeleted)} 个口型切片/"
+                print(f"[警告] [lipsync-clear-cache] {len(undeleted)} 个口型切片/"
                       f"片段未能删除（如被占用），其中 HD 切片缺失的 span "
                       f"将按需重切重生成: "
                       + "、".join(f.name for f in undeleted[:10]))
@@ -608,7 +623,7 @@ def _run_lipsync_stage(
                 if product.exists():
                     try:
                         product.unlink()
-                        print(f"[lipsync-full-rerun] 已删除装配产物: {product.name}")
+                        print(f"[lipsync-clear-cache] 已删除装配产物: {product.name}")
                     except OSError as e:
                         print(f"[警告] 无法删除 {product.name}: {e}")
 
@@ -715,6 +730,12 @@ def _should_delete_translated_video(detail: dict | None,
     return bool(detail.get('lang_changed_stems', {}).get(lang_dir_name))
 
 
+def _need_compressed_upload(enable_visual_diarization: bool,
+                            lipsync: bool) -> bool:
+    """Step 1 是否走压缩视频上传路径：-v 或 --lipsync 任一开启即上传压缩视频。"""
+    return enable_visual_diarization or lipsync
+
+
 # ============================================================
 # 主流程
 # ============================================================
@@ -745,9 +766,10 @@ def process_video_pipeline(
     asr_reselect: bool = True,
     final_lufs: float = FINAL_AUDIO_LUFS,
     lipsync: bool = False,
-    lipsync_full_rerun: bool = False,
-    lipsync_full_res: bool = False,
+    lipsync_clear_cache: bool = False,
+    lipsync_reanalyze: bool = False,
     burn_logo: bool = True,
+    burn_logo_image: Path | None = None,
     burn_logo_corner: str = "auto",
     burn_logo_hold: float = 60.0,
     burn_logo_fade: float = 1.0,
@@ -764,18 +786,20 @@ def process_video_pipeline(
     上传策略：
         - enable_visual_diarization=False 且 lipsync=False（默认）：本地 ffmpeg 抽 mp3
           -> 上传 mp3 给服务端，节省上传带宽（mp3 体积 ~ mp4 视频流的 1/10）。
-        - enable_visual_diarization 或 lipsync 任一开启：本地压缩视频到 480p/25fps
-          -> 上传压缩版给服务端（原名上传，保持 stem 一致）。
+        - enable_visual_diarization 或 lipsync 任一开启：本地压缩视频
+          到 480p/25fps -> 上传压缩版给服务端（原名上传，保持 stem 一致）。
           -v 时供服务端在 diarization 阶段结合视觉信号辅助说话人切分；
-          --lipsync 时作音源 + 口型分析源（TBDub 归属链在压缩原始视频上跑）。
+          --lipsync 时作音源 + 口型分析源（口型服务归属链在压缩原始视频上跑）。
           压缩策略：短边 480px（与 S3FD minDetSize 对齐）、25fps、CRF 30，
           体积约为原版的 1/5~1/10。最终合成视频仍使用本地高清原版。
     """
+    if burn_logo_image is not None and not burn_logo_image.is_file():
+        raise ValueError(f"--burn-logo-image 水印图不存在: {burn_logo_image}")
     use_gpu = detect_gpu_available()
     gpu_status = "GPU 加速" if use_gpu else "CPU 模式"
-    # 上传路径选择：-v（视觉 diarization）或 --lipsync（口型分析）任一开启
-    # → 上传压缩视频；两者都不开 → 只传 mp3
-    upload_compressed_video = enable_visual_diarization or lipsync
+    # 上传路径选择：-v 或 --lipsync 任一开启 → 上传压缩视频；两者都不开 → 只传 mp3
+    upload_compressed_video = _need_compressed_upload(
+        enable_visual_diarization, lipsync)
     upload_mode = "上传视频" if upload_compressed_video else "上传音频"
     _log(f"处理 {len(video_paths)} 个视频文件... ({upload_mode}; 音轨合并: {gpu_status})")
 
@@ -870,7 +894,7 @@ def process_video_pipeline(
             # 压缩视频后上传（短边 480p / 25fps / CRF 30），节省上传带宽
             # -v：服务端 diarization 阶段结合视觉信号切分说话人；
             # --lipsync：服务端只把压缩视频当音源 + 口型
-            # 分析源（TBDub analyze 在压缩原始视频上跑归属链）
+            # 分析源（口型服务 analyze 在压缩原始视频上跑归属链）
             # 最终合成视频仍使用本地高清原版（Step 3/4 中 mux/装配使用 video_path）
             compressed_path = build_compressed_upload_path(video_path)
             if compressed_path.exists() and \
@@ -953,8 +977,8 @@ def process_video_pipeline(
         if extra_translation_guideline:
             audio_argv.extend(["--extra-translation-guideline", extra_translation_guideline])
 
-        if enable_visual_diarization or lipsync:
-            # -v：服务端开视觉 diarization；--lipsync-only：不开视觉
+        if upload_compressed_video:
+            # -v：服务端开视觉 diarization；仅 --lipsync（未带 -v）：不开视觉
             # diarization，压缩视频只作音源 + 口型分析源
             if enable_visual_diarization:
                 audio_argv.append("--enable-visual-diarization")
@@ -1066,10 +1090,13 @@ def process_video_pipeline(
     step_start = time.perf_counter()
     _log("--- Step 3: 合并音轨 ---")
 
-    # 品牌水印：默认打标；资产缺失时警告一次并降级为不打标，不阻断合成
+    # 品牌水印：默认打标；--burn-logo-image 指定自定义图（存在性已在入口校验）；
+    # 用品牌默认图时资产缺失警告一次并降级为不打标，不阻断合成
     logo_png: Path | None = None
     if burn_logo:
-        if BRAND_LOGO_PATH.exists():
+        if burn_logo_image is not None:
+            logo_png = burn_logo_image
+        elif BRAND_LOGO_PATH.exists():
             logo_png = BRAND_LOGO_PATH
         else:
             print(f"[警告] 品牌水印 logo 资产缺失，本次合成不打标: {BRAND_LOGO_PATH}")
@@ -1161,29 +1188,31 @@ def process_video_pipeline(
 
     _log(f"Step 3 完成，耗时 {_format_duration(time.perf_counter() - step_start)}")
 
-    # ── Step 4: 口型对齐（可选，两阶段）──────────────────────
-    # 必须早于 US3 归档：口型阶段要复用服务端任务目录（上传压缩视频/HD 片段、
+    # ── Step 4: 口型对齐（可选）────────────────────
+    # 必须早于 US3 归档：口型阶段要复用服务端任务目录（上传压缩视频/高清切片、
     # 下载 plan 与口型产物），归档会把服务端本地文件清掉。失败一律警告并继续，
     # 翻译成片照常交付（产物并存，口型失败不阻断）；
     # stop_after_translation 已在上方提前 return，不走本步。
     if lipsync:
         step_start = time.perf_counter()
-        _log("--- Step 4: 口型对齐（TBDub 两阶段）---")
+        _log("--- Step 4: 口型对齐 ---")
+        step_kwargs = dict(
+            task_id_dir=task_id_dir,
+            keep_server_files=keep_server_files,
+            lipsync_clear_cache=lipsync_clear_cache,
+            lipsync_reanalyze=lipsync_reanalyze,
+            logo_png=logo_png,
+            logo_corner=burn_logo_corner,
+            logo_hold=burn_logo_hold,
+            logo_fade=burn_logo_fade,
+            logo_rest=burn_logo_rest,
+            logo_pop=burn_logo_pop,
+            use_gpu=use_gpu,
+        )
         try:
             _run_lipsync_stage(
-                video_data, skipped_videos, target_codes, server_url,
-                task_id_dir=task_id_dir,
-                keep_server_files=keep_server_files,
-                lipsync_full_rerun=lipsync_full_rerun,
-                lipsync_full_res=lipsync_full_res,
-                logo_png=logo_png,
-                logo_corner=burn_logo_corner,
-                logo_hold=burn_logo_hold,
-                logo_fade=burn_logo_fade,
-                logo_rest=burn_logo_rest,
-                logo_pop=burn_logo_pop,
-                use_gpu=use_gpu,
-            )
+                video_data, skipped_videos, target_codes,
+                server_url, **step_kwargs)
         except KeyboardInterrupt:
             raise
         except Exception as e:
@@ -1206,7 +1235,7 @@ def process_video_pipeline(
 
 # video pipeline
 # 翻译模型 fallback 链：按顺序依次尝试，前一模型请求失败/译文验证不通过时切换下一个。
-# 同一模型名可重复出现（如 qwen3.8-flash 两次）：重复 N 次 = 占 N 个槽位、获得 N 次
+# 同一模型名可重复出现（如 deepseek-v4.1-flash 三次）：重复 N 次 = 占 N 个槽位、获得 N 次
 # 独立采样机会——LLM 输出有随机性，重试同一模型也可能给出不同译文。
 # 这是有意设计，列表去重会减少重试机会，请勿"修正"重复项。
 # 成本分工：专用翻译模型免费、打头做单句大头采样，通用模型计费、兜底语义与指令跟随（专用不服从长度指令时由方向校验拒绝后落到通用段）。
@@ -1284,31 +1313,33 @@ def main():
                         '默认开启；传 --no-burn-logo 关闭。'
                         '打标会对视频流重编码（有 GPU 时走 NVENC 硬件加速），合成耗时会相应增加。')
     p.add_argument('--burn-logo-corner', choices=['auto', 'tr', 'br', 'bl', 'tl'], default='auto',
-                   help='水印角：auto=抽帧检测四角占用自动避让（默认，对角优先：无占用选 tr，'
+                   help='水印角：auto=抽帧检测四角占用自动避让（默认，对角优先：无占用选 br，'
                         '有占用优先选占用角的对角，原视频自带台标时不叠上去）；'
                         'tr/bl/br/tl=手动指定。仅 --burn-logo 开启时生效。')
     p.add_argument('--burn-logo-static', action='store_true',
                    help='水印整片常亮（旧行为）：关闭 60s 循环与弹出动画；'
                         '避让选角仍生效。仅 --burn-logo 开启时生效。')
+    p.add_argument('--burn-logo-image', type=Path, default=None,
+                   help='自定义水印图 PNG 路径：换成你自己的 logo（替代品牌默认图），'
+                        '避让选角、60s 循环与弹出动画规格不变；文件缺失直接报错。'
+                        '仅 --burn-logo 开启时生效，详见 品牌水印logo说明.md。')
 
     p.add_argument('--lipsync', '-l', action='store_true',
-                   help='翻译成片后追加口型对齐（TBDub 两阶段：上传压缩视频远程分析归属 → '
-                        '逐 span 切 HD 片段远程生成口型片段 → 本地装配）。将自动上传压缩视频'
-                        '（480p/25fps，等同 -v 通道）；口型片段与装配成片'
-                        ' <原名>_translated_<语言>_lipsync.mp4 保存在本地，翻译成片不受影响。'
-                        '交付分辨率默认长边 ≤1920（1080p 等比缩小），需原始画质时加 '
-                        '--lipsync-full-res。'
-                        '单条视频分析上限 300s（超出该条跳过口型）；句级增量重跑，'
-                        '失败只警告并继续（失败 span 保留原画面）。默认关闭。')
-    p.add_argument('--lipsync-full-rerun', action='store_true',
-                   help='口型对齐全量重做：删除全部口型片段、HD 切片与装配成片后强制重做'
+                   help='翻译成片后追加口型对齐（上传压缩视频远程分析归属 → 逐驱动窗切高清片段远程生成 → '
+                        '本地装配），输出 <原名>_translated_<语言>_lipsync.mp4，翻译成片不受影响。'
+                        '将自动上传压缩视频（480p/25fps，等同 -v 通道）。'
+                        '交付分辨率长边 ≤1920。单条视频分析上限 300s（超出跳过口型）；'
+                        '句级增量重跑，失败只警告并继续。默认关闭。')
+    p.add_argument('--lipsync-clear-cache', action='store_true',
+                   help='删除全部已缓存的口型产物（HD 切片、口型片段、装配成片及报告）后重做'
                         '（归属计划仍合法时复用，不重跑分析）。'
                         '仅 --lipsync 开启时生效。')
-    p.add_argument('--lipsync-full-res', action='store_true',
-                   help='口型对齐保留原分辨率（默认交付分辨率长边 ≤1920，1080p 等比缩小）；'
-                        '4K 等高分辨率素材生成内存开销大，仅确有原始画质需求时开启。'
+    p.add_argument('--lipsync-reanalyze', action='store_true',
+                   help='口型对齐重新分析归属计划：跳过计划复用判定，重跑远程分析；'
+                        '旧口型切片/片段全部作废并重新生成，装配成片自动重装配'
+                        '（分析约 1× 视频时长）。用于归属计划仍判可复用、'
+                        '但需按当前分析逻辑重出的场景。'
                         '仅 --lipsync 开启时生效。')
-
     # 连接目标：--local 直连本机服务端（调试用）；默认走云端调度器自动分配
     p.add_argument('--local', action='store_true',
                    help='连接本机服务端 http://localhost:8000（调试用）；'
@@ -1392,9 +1423,10 @@ def main():
             asr_reselect=args.asr_reselect,
             final_lufs=args.final_lufs,
             lipsync=args.lipsync,
-            lipsync_full_rerun=args.lipsync_full_rerun,
-            lipsync_full_res=args.lipsync_full_res,
+            lipsync_clear_cache=args.lipsync_clear_cache,
+            lipsync_reanalyze=args.lipsync_reanalyze,
             burn_logo=args.burn_logo,
+            burn_logo_image=args.burn_logo_image,
             burn_logo_corner=args.burn_logo_corner,
             burn_logo_hold=999999.0 if args.burn_logo_static else 60.0,
             burn_logo_pop=not args.burn_logo_static,

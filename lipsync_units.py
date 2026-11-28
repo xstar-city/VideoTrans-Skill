@@ -7,7 +7,7 @@ Step 4 两阶段编排所需的纯函数与 ffmpeg 操作，供 video_translate.
 edit_rerun.py 复用：
 
 - 句窗解析（ASR txt stem + 时长行）
-- plan 加载与陈旧判定（压缩视频 md5 + ASR 句窗指纹 与存档记录比对）
+- plan 加载与陈旧判定（压缩视频 md5 + ASR 句窗指纹 + 分析口径版本 与存档记录比对）
 - HD 无声切片（-ss t0 -an -vf fps=25[,lanczos scale] -frames:v N 钉死帧数）
 - 客户端装配（未覆盖区按帧号 trim + 口型片段 concat + logo 叠加 + final.mp3 整轨）
 - 口型产物删除（句级 span 删除 / 全量作废 / 新任务清理）
@@ -22,11 +22,11 @@ edit_rerun.py 复用：
     segments/<语言>/lipsync/{video}_translated_{lang}_span{NN}.report.md 片段生成报告
     {video}_translated_{lang}_lipsync.mp4                   装配成片（视频同目录）
 
-plan 陈旧判定 sidecar 说明：TBDub plan v1 全载荷 sha256 指纹冻结（任何字段改动
+plan 陈旧判定 sidecar 说明：口型服务 plan v1 全载荷 sha256 指纹冻结（任何字段改动
 即被其 load 拒绝），客户端不能把自记字段写进 plan 本体，因此「压缩视频 hash +
-ASR 句窗指纹」记录在独立 sidecar lipsync-plan.meta.json（客户端存档 plan 时
-写入）；任一与当前不符 → plan 作废重跑 analyze（失效判据：压缩视频或
-句窗结构变更 → 重跑；仅译文 / TTS 变更 → plan 复用）。
+ASR 句窗指纹 + 分析口径版本」记录在独立 sidecar lipsync-plan.meta.json（客户端
+存档 plan 时写入）；任一与当前不符或记录缺失 → plan 作废重跑 analyze（失效判据：
+压缩视频、句窗结构或分析口径版本变更 → 重跑；仅译文 / TTS 变更 → plan 复用）。
 """
 
 from __future__ import annotations
@@ -51,15 +51,20 @@ PLAN_FILENAME = 'lipsync-plan.json'
 PLAN_REPORT_FILENAME = 'lipsync-plan.report.md'
 PLAN_META_FILENAME = 'lipsync-plan.meta.json'
 
-# TBDub 工作帧率（交付统一 25fps）
+# 分析口径版本：归属分析（analyze）链的口径代号。归属分析逻辑或其默认参数
+# 变更时递增；仅片段生成逻辑变更不递增（片段重做走 --lipsync-clear-cache）。
+# plan 由旧口径产出（含未记录版本的旧存档）即判陈旧，重跑 analyze
+# v2：分析口径变更（单身份直通）。
+LIPSYNC_ANALYZER_VERSION = 2
+
+# 口型服务工作帧率（交付统一 25fps）
 WORK_FPS = 25
 
-# 默认交付分辨率长边上限（宪法原则 2：默认 1080p，等比缩小、偶数对齐、不放大；
-# --lipsync-full-res 时保留原分辨率）
+# 交付分辨率长边上限（宪法原则 2：长边 ≤1920，等比缩小、偶数对齐、不放大）
 LIPSYNC_MAX_LONG_EDGE = 1920
 
 # span 序号在文件名中的形态：`:02d` 两位零填充（序号 ≥100 自然进三位，
-# 与 TBDub 侧输出名对齐）。口型片段 `*_span{NN}.mp4` 与其报告
+# 与口型服务侧输出名对齐）。口型片段 `*_span{NN}.mp4` 与其报告
 # `*_span{NN}.mp4.report.md`——消费端正则按 `\d{2,}` 匹配，两位/三位通吃
 _SPAN_ARTIFACT_RE = re.compile(r'_span\d{2,}\.mp4(\.report\.md)?$')
 
@@ -122,7 +127,7 @@ def asr_windows_fingerprint(windows: list[dict]) -> str:
 
 
 def build_manifest_entries(windows: list[dict]) -> list[dict]:
-    """组 TBDub analyze 的 segments_manifest（语言无关 stem 命名）。
+    """组口型服务 analyze 的 segments_manifest（语言无关 stem 命名）。
 
     tts_file / orig_file 均用 `<stem>.mp3` 占名：分析不需要 TTS（声纹只用
     原声），原声分句 = 服务端 segments/<stem>.mp3，basename
@@ -158,7 +163,7 @@ def load_plan(plan_file: Path) -> tuple[dict | None, str | None]:
     """加载客户端存档的 plan.json，返回 (plan, 失败原因)。
 
     只做消费侧最小校验（plan_version / spans / payload_fingerprint 在位）；
-    载荷完整性与帧域一致性由 TBDub 侧 load 深校验（两层失效校验）。
+    载荷完整性与帧域一致性由口型服务侧 load 深校验（两层失效校验）。
     """
     try:
         plan = json.loads(plan_file.read_text(encoding='utf-8'))
@@ -173,7 +178,7 @@ def load_plan(plan_file: Path) -> tuple[dict | None, str | None]:
     if not isinstance(plan.get('spans'), list):
         return None, "plan 缺少 spans 数组"
     if not plan.get('payload_fingerprint'):
-        return None, "plan 缺少载荷指纹（旧版 plan，TBDub 侧会拒绝）"
+        return None, "plan 缺少载荷指纹（旧版 plan，口型服务侧会拒绝）"
     return plan, None
 
 
@@ -188,11 +193,12 @@ def load_plan_meta(meta_file: Path) -> dict | None:
 
 def write_plan_meta(meta_file: Path, compressed_video: Path,
                     windows: list[dict]) -> None:
-    """存档 plan 时写入陈旧判定 sidecar（压缩视频 md5 + 句窗指纹）。"""
+    """存档 plan 时写入陈旧判定 sidecar（压缩视频 md5 + 句窗指纹 + 分析口径版本）。"""
     meta = {
         'compressed_video': compressed_video.name,
         'compressed_video_md5': compute_file_md5(compressed_video),
         'asr_windows_fingerprint': asr_windows_fingerprint(windows),
+        'analyzer_version': LIPSYNC_ANALYZER_VERSION,
         'n_windows': len(windows),
         'archived_at': datetime.now().isoformat(timespec='seconds'),
     }
@@ -206,14 +212,25 @@ def plan_staleness_reason(plan: dict | None, meta: dict | None,
                           windows_fp: str) -> str | None:
     """判定 plan 是否陈旧，返回原因文本；None = 可复用。
 
-    失效判据：压缩视频内容变更 / 句窗结构变更 / plan 本体
-    或存档记录缺失损坏。译文 / TTS 变更不触发（指纹不含文本）。
+    失效判据：分析口径版本变更 / 压缩视频内容变更 / 句窗结构变更 /
+    plan 本体或存档记录缺失损坏（存档未记录或非整数分析口径版本同判陈旧）。
+    译文 / TTS 变更不触发（指纹不含文本）。
     """
     if plan is None:
         # load_plan 的失败原因由调用方另行打印；这里给统一口径
         return 'plan 缺失或不可读'
     if meta is None:
         return 'plan 存档指纹缺失（lipsync-plan.meta.json 不存在或损坏）'
+    archived_version = meta.get('analyzer_version')
+    if archived_version is None:
+        return (f'存档未记录分析口径版本，当前口径版本 '
+                f'{LIPSYNC_ANALYZER_VERSION}')
+    if type(archived_version) is not int:
+        return (f'存档分析口径版本非法（{archived_version!r}），当前口径版本 '
+                f'{LIPSYNC_ANALYZER_VERSION}')
+    if archived_version != LIPSYNC_ANALYZER_VERSION:
+        return (f'分析口径版本变更：存档 {archived_version} → 当前 '
+                f'{LIPSYNC_ANALYZER_VERSION}')
     if compressed_md5 is not None and \
             meta.get('compressed_video_md5') != compressed_md5:
         return '压缩视频内容变更'
@@ -442,10 +459,9 @@ def count_video_frames(path: Path) -> int:
         return 0
 
 
-def resolve_lipsync_dims(orig_w: int, orig_h: int, *,
-                         full_res: bool = False) -> tuple[int, int]:
-    """交付分辨率：默认长边 ≤1920 等比缩小（偶数对齐、不放大）；full_res=True 保留原分辨率。"""
-    if full_res or max(orig_w, orig_h) <= LIPSYNC_MAX_LONG_EDGE:
+def resolve_lipsync_dims(orig_w: int, orig_h: int) -> tuple[int, int]:
+    """交付分辨率：长边 ≤1920 等比缩小（偶数对齐、不放大）；已不超上限保持原样。"""
+    if max(orig_w, orig_h) <= LIPSYNC_MAX_LONG_EDGE:
         return orig_w, orig_h
     ratio = LIPSYNC_MAX_LONG_EDGE / max(orig_w, orig_h)
     return int(orig_w * ratio) // 2 * 2, int(orig_h * ratio) // 2 * 2
@@ -458,9 +474,9 @@ def cut_hd_slice(video_path: Path, t0: float, n_frames: int, dst: Path,
     交付分辨率（默认长边 ≤1920，scale_wh 由调用方按宪法原则 2 解析）：
     scale_wh 非 None 时以 lanczos 缩放，None 保持原分辨率。
     `-frames:v N`（N = span.n_frames）必须钉死——
-    23.976→25 转码自然 `-t` 切割常态 ±1 帧漂移，TBDub 入口硬契约（帧数 ==
+    23.976→25 转码自然 `-t` 切割常态 ±1 帧漂移，口型服务入口硬契约（帧数 ==
     plan 声明）会显式拒绝（实证：同素材自然切割 93 帧 vs plan 92）。
-    编码参数对齐 TBDub 口型片段产物（h264 / yuv420p）；无音轨（-an）。
+    编码参数对齐口型服务的口型片段产物（h264 / yuv420p）；无音轨（-an）。
     """
     dst.parent.mkdir(parents=True, exist_ok=True)
     vf = f'fps={WORK_FPS}'
@@ -787,7 +803,8 @@ def delete_lipsync_products(video_path: Path, target_codes: list[str],
 
 __all__ = [
     'LIPSYNC_DIRNAME', 'PLAN_FILENAME', 'PLAN_REPORT_FILENAME',
-    'PLAN_META_FILENAME', 'WORK_FPS', 'LIPSYNC_MAX_LONG_EDGE',
+    'PLAN_META_FILENAME', 'LIPSYNC_ANALYZER_VERSION', 'WORK_FPS',
+    'LIPSYNC_MAX_LONG_EDGE',
     'parse_asr_windows', 'asr_windows_fingerprint', 'build_manifest_entries',
     'compute_file_md5',
     'load_plan', 'load_plan_meta', 'write_plan_meta', 'plan_staleness_reason',

@@ -8,12 +8,18 @@
 
 视频画面/背景音轨保持原样，不做任何伸缩。
 
+--lipsync 走分轨两阶段（压缩视频远程分析归属 → 逐驱动窗切高清片段远程生成 → 本地装配），
+单人视频同样适用。
+
 使用方式：
     python video_translate_basic.py "video.mp4" -t en
     python video_translate_basic.py "a.mp4" "b.mp4" -t en ja
 
-与 video_translate.py 的区别仅在于默认参数（basic ASR、无 diarization、无非语言检测），
-所有完整参数仍可通过命令行覆盖。
+与 video_translate.py 的区别在默认参数：ASR 模式 basic（ASR 自带说话人切分，不做二次精细
+切分）、非语言人声/唱歌检测关闭、残差噪音提取关闭；视觉 diarization 不提供开关（固定关闭）。
+翻译模型列表（--translation-models）、降噪级别（--denoise）等常用参数可在命令行覆盖；未提供
+开关的高级参数（TTS 重试次数、语速偏好、审查链、ASR 候选重选等）沿用高级模式的默认值，
+可覆盖范围以 --help 为准。
 """
 
 from __future__ import annotations
@@ -64,23 +70,34 @@ def main():
                         '默认开启；传 --no-burn-logo 关闭。'
                         '打标会对视频流重编码（有 GPU 时走 NVENC 硬件加速），合成耗时会相应增加。')
     p.add_argument('--burn-logo-corner', choices=['auto', 'tr', 'br', 'bl', 'tl'], default='auto',
-                   help='水印角：auto=抽帧检测四角占用自动避让（默认，对角优先：无占用选 tr，'
+                   help='水印角：auto=抽帧检测四角占用自动避让（默认，对角优先：无占用选 br，'
                         '有占用优先选占用角的对角，原视频自带台标时不叠上去）；'
                         'tr/bl/br/tl=手动指定。仅 --burn-logo 开启时生效。')
     p.add_argument('--burn-logo-static', action='store_true',
                    help='水印整片常亮（旧行为）：关闭 60s 循环与弹出动画；'
                         '避让选角仍生效。仅 --burn-logo 开启时生效。')
+    p.add_argument('--burn-logo-image', type=Path, default=None,
+                   help='自定义水印图 PNG 路径：换成你自己的 logo（替代品牌默认图），'
+                        '避让选角、60s 循环与弹出动画规格不变；文件缺失直接报错。'
+                        '仅 --burn-logo 开启时生效，详见 品牌水印logo说明.md。')
     p.add_argument("--translation-models", default=",".join(DEFAULT_MODELS), help="翻译模型列表，以逗号分隔，按顺序依次尝试。同一模型可重复出现，重复=失败后用该模型再采样一次。默认使用与完整版相同的模型列表。")
     p.add_argument("--extra-translation-guideline", default=None, help="额外翻译指南文本文件路径")
-    p.add_argument('--lipsync', action='store_true',
-                   help='翻译成片后追加口型对齐（TBDub）：远程重绘嘴部，输出 <原名>_lipsync 成片与质量报告。'
-                        '成本约 10× 视频时长，默认关闭；单条视频上限 300s（超出跳过口型），'
-                        '失败只警告并继续，翻译成片照常交付。')
-    p.add_argument('--lipsync-speak-thresh', type=float, default=None,
-                   help='口型「是否说话」判定 logit 阈值（TBDub mask_speak_thresh）；'
-                        '缺省不传、跟随 TBDub 服务端默认（当前 0.0）。'
-                        '调高（0.5~1.5）更严格、听者误对齐更少但句首尾轻声帧可能不同步；'
-                        '调低（约 -1.0）口型更满、听者误对齐回升。')
+    p.add_argument('--lipsync', '-l', action='store_true',
+                   help='翻译成片后追加口型对齐（上传压缩视频远程分析归属 → 逐驱动窗切高清片段远程生成 → '
+                        '本地装配），输出 <原名>_translated_<语言>_lipsync.mp4，翻译成片不受影响。'
+                        '将自动上传压缩视频（480p/25fps，等同 -v 通道）。'
+                        '交付分辨率长边 ≤1920。单条视频分析上限 300s（超出跳过口型）；'
+                        '句级增量重跑，失败只警告并继续。默认关闭。')
+    p.add_argument('--lipsync-clear-cache', action='store_true',
+                   help='删除全部已缓存的口型产物（HD 切片、口型片段、装配成片及报告）后重做'
+                        '（归属计划仍合法时复用，不重跑分析）。'
+                        '仅 --lipsync 开启时生效。')
+    p.add_argument('--lipsync-reanalyze', action='store_true',
+                   help='口型对齐重新分析归属计划：跳过计划复用判定，重跑远程分析；'
+                        '旧口型切片/片段全部作废并重新生成，装配成片自动重装配'
+                        '（分析约 1× 视频时长）。用于归属计划仍判可复用、'
+                        '但需按当前分析逻辑重出的场景。'
+                        '仅 --lipsync 开启时生效。')
     # ── 工作流参数 ──
     p.add_argument('--stop-after-translation', action='store_true',
                    help='翻译完成后停止流水线，跳过 TTS / 音频合并 / 最终混音。'
@@ -148,8 +165,10 @@ def main():
             keep_server_files=args.keep_server_files,
             final_lufs=args.final_lufs,
             lipsync=args.lipsync,
-            lipsync_speak_thresh=args.lipsync_speak_thresh,
+            lipsync_clear_cache=args.lipsync_clear_cache,
+            lipsync_reanalyze=args.lipsync_reanalyze,
             burn_logo=args.burn_logo,
+            burn_logo_image=args.burn_logo_image,
             burn_logo_corner=args.burn_logo_corner,
             burn_logo_hold=999999.0 if args.burn_logo_static else 60.0,
             burn_logo_pop=not args.burn_logo_static,

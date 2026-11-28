@@ -1,0 +1,374 @@
+#!/usr/bin/env python3
+"""lipsync 入口开关对称性离线测试（自包含可直跑，全离线不跑 ffmpeg、不发网络请求）。
+
+目的：钉死「所有管线入口都走分轨接口，三个口型开关齐全、说明逐字一致且全部
+透传」，防止以后新增入口或改动入口时漏掉开关或把说明改岔。
+
+覆盖：
+- --help 面：捕获三个管线入口（video_translate.py / batch_video_translate.py /
+  video_translate_basic.py）的 ArgumentParser，断言它们均暴露 --lipsync、
+  --lipsync-clear-cache、--lipsync-reanalyze（均为 store_true），且不再暴露
+  --lipsync-full-rerun / --lipsync-full-res；--lipsync 的说明均含 1920、
+  压缩视频与本地装配等分轨两阶段表述、不含「直传」字样、不含
+  --lipsync-full-res；三个入口的同名开关说明（--lipsync /
+  --lipsync-clear-cache / --lipsync-reanalyze）各自逐字相同。
+  另跑三入口 --help 子进程冒烟，退出码必须为 0。
+- 透传面：三个入口把 --lipsync / --lipsync-clear-cache / --lipsync-reanalyze
+  原样透传给 process_video_pipeline 的 kwargs（带/不带开关两种情形）；kwargs
+  中不存在 lipsync_full_rerun / lipsync_full_res。
+- Step 4 组装面：process_video_pipeline 以空视频列表离线跑，断言
+  --lipsync-reanalyze / --lipsync-clear-cache 进入 _run_lipsync_stage 的 kwargs。
+- 上传路径面：_need_compressed_upload 真值表——-v 或 --lipsync 任一开启即压缩上传。
+- 命名面：口型成片后缀恒 `.mp4`（非 mp4 源不沿用源后缀）。
+
+跑法：
+    cd 对外客户端 && PYTHONIOENCODING=utf-8 \
+      "D:/ProgramData/miniconda3/envs/videotrans/python.exe" Test/test_lipsync_entry_flags.py
+"""
+from __future__ import annotations
+
+import argparse
+import contextlib
+import io
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+CLIENT_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(CLIENT_ROOT))
+
+import batch_video_translate
+import video_translate
+import video_translate_basic
+
+OLD_FLAGS = ("--lipsync-full-rerun", "--lipsync-full-res")
+
+
+class _ParserCaptured(Exception):
+    """parse_args 被替换后抛出，携带尚未解析的 ArgumentParser。"""
+
+    def __init__(self, parser: argparse.ArgumentParser):
+        super().__init__("ArgumentParser captured")
+        self.parser = parser
+
+
+def _capture_parser(module) -> argparse.ArgumentParser:
+    """跑 module.main() 到 parse_args() 那一刻，截获并返回其 ArgumentParser。
+
+    三个入口的 main() 均为「建 parser → add_argument… → parse_args()」，
+    parse_args() 之前无网络/文件副作用，因此替换 parse_args 后中途抛出即可。
+    """
+    def _capture(self, *args, **kwargs):
+        raise _ParserCaptured(self)
+
+    with mock.patch.object(argparse.ArgumentParser, "parse_args", _capture):
+        try:
+            module.main()
+        except _ParserCaptured as exc:
+            return exc.parser
+    raise AssertionError(f"{module.__name__}.main() 未在 parse_args 处停下")
+
+
+def _options(parser: argparse.ArgumentParser) -> dict:
+    """{option_string: action}：遍历 parser._actions 收集全部选项串。"""
+    opts = {}
+    for action in parser._actions:
+        for option in action.option_strings:
+            opts[option] = action
+    return opts
+
+
+class TestHelpSurface(unittest.TestCase):
+    """--help 面：捕获各入口 ArgumentParser，校验开关齐全、store_true 与文案一致。"""
+
+    ENTRYPOINTS = (
+        "video_translate.py",
+        "batch_video_translate.py",
+        "video_translate_basic.py",
+    )
+
+    MODULES = {
+        "video_translate.py": video_translate,
+        "batch_video_translate.py": batch_video_translate,
+        "video_translate_basic.py": video_translate_basic,
+    }
+
+    @classmethod
+    def setUpClass(cls):
+        # 每个入口的 parser 只需构建一次，多条用例复用
+        cls.parsers = {
+            entry: _capture_parser(cls.MODULES[entry])
+            for entry in cls.ENTRYPOINTS}
+
+    def test_pipeline_entrypoints_expose_all_flags(self):
+        for entry in self.ENTRYPOINTS:
+            with self.subTest(entry=entry):
+                opts = _options(self.parsers[entry])
+                for flag in ("--lipsync", "--lipsync-clear-cache",
+                             "--lipsync-reanalyze"):
+                    # 不用 assertIn(opts)：失败信息会把整个选项字典连语种码全打出来
+                    self.assertTrue(flag in opts,
+                                    f"{entry} 缺少口型开关 {flag}"
+                                    f"（现有：{sorted(opts)}）")
+                    self.assertIsInstance(
+                        opts[flag], argparse._StoreTrueAction)
+                for flag in OLD_FLAGS:
+                    self.assertNotIn(flag, opts, f"{entry} 不应再暴露旧开关 {flag}")
+
+    def test_lipsync_help_identical(self):
+        """三管线入口 --lipsync 的说明逐字相同且非空。"""
+        helps = []
+        for entry in self.ENTRYPOINTS:
+            action = _options(self.parsers[entry])["--lipsync"]
+            self.assertTrue(action.help)
+            helps.append(action.help)
+        self.assertEqual(len(set(helps)), 1, helps)
+
+    def test_lipsync_clear_cache_help_identical(self):
+        """三管线入口 --lipsync-clear-cache 的说明逐字相同且非空。"""
+        helps = []
+        for entry in self.ENTRYPOINTS:
+            action = _options(self.parsers[entry])["--lipsync-clear-cache"]
+            self.assertTrue(action.help)
+            helps.append(action.help)
+        self.assertEqual(len(set(helps)), 1, helps)
+
+    def test_lipsync_reanalyze_help_identical(self):
+        """三管线入口 --lipsync-reanalyze 的说明逐字相同且非空。"""
+        helps = []
+        for entry in self.ENTRYPOINTS:
+            action = _options(self.parsers[entry])["--lipsync-reanalyze"]
+            self.assertTrue(action.help)
+            helps.append(action.help)
+        self.assertEqual(len(set(helps)), 1, helps)
+
+    def test_entrypoints_expose_reanalyze(self):
+        """全部入口暴露 --lipsync-reanalyze（所有入口都走分轨两阶段）。"""
+        for entry in self.ENTRYPOINTS:
+            with self.subTest(entry=entry):
+                opts = _options(self.parsers[entry])
+                self.assertTrue(
+                    "--lipsync-reanalyze" in opts,
+                    f"{entry} 缺少口型开关 --lipsync-reanalyze"
+                    f"（现有：{sorted(opts)}）")
+                self.assertIsInstance(
+                    opts["--lipsync-reanalyze"], argparse._StoreTrueAction)
+
+    def test_lipsync_help_mentions_1920_and_no_full_res(self):
+        """--lipsync 的说明含 1920 且不再提 --lipsync-full-res。"""
+        for entry in self.ENTRYPOINTS:
+            with self.subTest(entry=entry):
+                help_text = _options(self.parsers[entry])["--lipsync"].help
+                self.assertIn("1920", help_text)
+                self.assertNotIn("--lipsync-full-res", help_text)
+
+    def test_lipsync_help_mentions_split_route(self):
+        """--lipsync 的说明标明分轨两阶段，且不再出现直传字样。"""
+        for entry in self.ENTRYPOINTS:
+            with self.subTest(entry=entry):
+                help_text = _options(self.parsers[entry])["--lipsync"].help
+                self.assertIn("压缩视频", help_text)
+                self.assertIn("本地装配", help_text)
+                self.assertNotIn("直传", help_text)
+
+    def test_entry_help_exits_zero(self):
+        """三入口 --help 子进程冒烟：退出码必须为 0。"""
+        env = dict(os.environ)
+        env["PYTHONUTF8"] = "1"
+        env["PYTHONIOENCODING"] = "utf-8"
+        scripts = list(self.ENTRYPOINTS)
+        for script_rel in scripts:
+            with self.subTest(entry=script_rel):
+                script = CLIENT_ROOT / script_rel
+                proc = subprocess.run(
+                    [sys.executable, str(script), "--help"],
+                    capture_output=True, encoding="utf-8", env=env,
+                    timeout=120)
+                self.assertEqual(
+                    proc.returncode, 0,
+                    f"{script_rel} --help 退出码 {proc.returncode}\n"
+                    f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}")
+
+
+class TestFlagPassthrough(unittest.TestCase):
+    """透传面：三个入口把开关原样透传给 process_video_pipeline。"""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.video_dir = self.root / "1"
+        self.video_dir.mkdir()
+        self.video = self.video_dir / "1.mp4"
+        self.video.write_bytes(b"x")
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _invoke(self, entry: str, extra_flags: list[str]):
+        """跑某个入口的 main()，返回记录的 process_video_pipeline kwargs。"""
+        calls = []
+
+        def fake_pipeline(*args, **kwargs):
+            calls.append(kwargs)
+
+        flags = list(extra_flags)
+        with contextlib.redirect_stdout(io.StringIO()):
+            if entry == "video_translate.py":
+                argv = ["video_translate.py", str(self.video)] + flags
+                with mock.patch.object(sys, "argv", argv), \
+                        mock.patch.object(
+                            video_translate, "resolve_server",
+                            lambda local=False: "http://mock"), \
+                        mock.patch.object(
+                            video_translate, "process_video_pipeline",
+                            fake_pipeline):
+                    video_translate.main()
+            elif entry == "video_translate_basic.py":
+                argv = ["video_translate_basic.py", str(self.video)] + flags
+                with mock.patch.object(sys, "argv", argv), \
+                        mock.patch.object(
+                            video_translate_basic, "resolve_server",
+                            lambda local=False: "http://mock"), \
+                        mock.patch.object(
+                            video_translate_basic, "process_video_pipeline",
+                            fake_pipeline):
+                    video_translate_basic.main()
+            elif entry == "batch_video_translate.py":
+                argv = ["batch_video_translate.py", str(self.root)] + flags
+                with mock.patch.object(sys, "argv", argv), \
+                        mock.patch.object(
+                            batch_video_translate, "resolve_server",
+                            lambda local=False: "http://mock"), \
+                        mock.patch.object(
+                            batch_video_translate, "get_video_duration",
+                            lambda p: 10.0), \
+                        mock.patch.object(
+                            video_translate, "process_video_pipeline",
+                            fake_pipeline):
+                    batch_video_translate.main()
+            else:
+                raise AssertionError(f"未知入口: {entry}")
+
+        self.assertEqual(len(calls), 1, f"{entry} 应恰好调用一次 process_video_pipeline")
+        return calls[-1]
+
+    def test_flags_forwarded_true(self):
+        for entry in TestHelpSurface.ENTRYPOINTS:
+            with self.subTest(entry=entry):
+                kwargs = self._invoke(
+                    entry, ["--lipsync", "--lipsync-clear-cache",
+                            "--lipsync-reanalyze"])
+                self.assertIs(kwargs.get("lipsync"), True)
+                self.assertIs(kwargs.get("lipsync_clear_cache"), True)
+                self.assertIs(kwargs.get("lipsync_reanalyze"), True)
+                self.assertNotIn("lipsync_full_rerun", kwargs)
+                self.assertNotIn("lipsync_full_res", kwargs)
+
+    def test_flags_forwarded_false_by_default(self):
+        for entry in TestHelpSurface.ENTRYPOINTS:
+            with self.subTest(entry=entry):
+                kwargs = self._invoke(entry, [])
+                self.assertIs(kwargs.get("lipsync"), False)
+                self.assertIs(kwargs.get("lipsync_clear_cache"), False)
+                self.assertIs(kwargs.get("lipsync_reanalyze"), False)
+                self.assertNotIn("lipsync_full_rerun", kwargs)
+                self.assertNotIn("lipsync_full_res", kwargs)
+
+    def test_reanalyze_only_keeps_clear_cache_false(self):
+        """只带 --lipsync-reanalyze：重分析为真、清缓存不被串成真。"""
+        for entry in TestHelpSurface.ENTRYPOINTS:
+            with self.subTest(entry=entry):
+                kwargs = self._invoke(
+                    entry, ["--lipsync", "--lipsync-reanalyze"])
+                self.assertIs(kwargs.get("lipsync_reanalyze"), True)
+                self.assertIs(kwargs.get("lipsync_clear_cache"), False)
+
+    def test_clear_cache_only_keeps_reanalyze_false(self):
+        """只带 --lipsync-clear-cache：清缓存为真、重分析为假（三开关对称）。"""
+        for entry in TestHelpSurface.ENTRYPOINTS:
+            with self.subTest(entry=entry):
+                kwargs = self._invoke(
+                    entry, ["--lipsync", "--lipsync-clear-cache"])
+                self.assertIs(kwargs.get("lipsync_clear_cache"), True)
+                self.assertIs(kwargs.get("lipsync_reanalyze"), False)
+
+
+class TestStep4Kwargs(unittest.TestCase):
+    """Step 4 把口型开关放进 _run_lipsync_stage 的 kwargs（单一路线，无分流）。
+
+    以空视频列表跑 process_video_pipeline：Step 1~3 无副作用，Step 4 调用被
+    替身捕获；打桩 detect_gpu_available 避免探测环境。
+    """
+
+    def _capture(self, **kwargs):
+        captured = {}
+
+        def fake_stage(*args, **call_kwargs):
+            captured.update(call_kwargs)
+
+        with (
+            contextlib.redirect_stdout(io.StringIO()),
+            mock.patch.object(
+                video_translate, "detect_gpu_available", lambda: False),
+            mock.patch.object(
+                video_translate, "_run_lipsync_stage", fake_stage),
+        ):
+            video_translate.process_video_pipeline(
+                [], ["en"], "http://mock", lipsync=True, **kwargs)
+        return captured
+
+    def _assert_common(self, kwargs):
+        self.assertIs(kwargs.get("lipsync_clear_cache"), True)
+        self.assertIn("logo_png", kwargs)
+        self.assertIs(kwargs.get("use_gpu"), False)
+
+    def test_forwards_reanalyze_when_set(self):
+        kwargs = self._capture(
+            lipsync_clear_cache=True, lipsync_reanalyze=True)
+        self.assertIs(kwargs.get("lipsync_reanalyze"), True)
+        self._assert_common(kwargs)
+
+    def test_reanalyze_defaults_false(self):
+        kwargs = self._capture(lipsync_clear_cache=True)
+        self.assertIs(kwargs.get("lipsync_reanalyze"), False)
+        self._assert_common(kwargs)
+
+
+class TestNeedCompressedUpload(unittest.TestCase):
+    """Step 1 上传路径：-v 或 --lipsync 任一开启即压缩上传。"""
+
+    def test_truth_table(self):
+        cases = [
+            # (visual, lipsync, expect)
+            (False, False, False),
+            (False, True, True),
+            (True, False, True),
+            (True, True, True),
+        ]
+        for visual, lipsync, expect in cases:
+            with self.subTest(visual=visual, lipsync=lipsync):
+                self.assertIs(
+                    video_translate._need_compressed_upload(visual, lipsync),
+                    expect)
+
+
+class TestLipsyncOutputSuffix(unittest.TestCase):
+    """口型成片后缀恒 `.mp4`（宪法原则 4）。"""
+
+    def test_non_mp4_source_gets_mp4_suffix(self):
+        self.assertEqual(
+            video_translate.build_lipsync_output_path(
+                Path("X_translated_zh.mkv")),
+            Path("X_translated_zh_lipsync.mp4"))
+        self.assertEqual(
+            video_translate.build_lipsync_output_path(
+                Path("X_translated_zh.mp4")),
+            Path("X_translated_zh_lipsync.mp4"))
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """lipsync 交付分辨率离线测试（自包含可直跑，全离线不跑 ffmpeg、不发网络请求）。
 
-覆盖：resolve_lipsync_dims 缩放/边界/奇数对齐/full_res；cut_hd_slice 的
+覆盖：resolve_lipsync_dims 缩放/边界/奇数对齐；cut_hd_slice 的
 scale_wh 注入；build_concat_filter 仅 base 片链缩放；assemble_lipsync_video
 的 target_wh 尺寸与验收期望；_validate_assembled 分辨率不符文案。
 
@@ -23,7 +23,7 @@ import lipsync_units as lsu
 
 
 class TestResolveLipsyncDims(unittest.TestCase):
-    """resolve_lipsync_dims：默认长边 ≤1920、偶数对齐、不放大、full_res 保留。"""
+    """resolve_lipsync_dims：长边 ≤1920、偶数对齐、不放大。"""
 
     def test_4k_landscape(self):
         self.assertEqual(lsu.resolve_lipsync_dims(3840, 2160), (1920, 1080))
@@ -42,10 +42,6 @@ class TestResolveLipsyncDims(unittest.TestCase):
 
     def test_small_no_upscale(self):
         self.assertEqual(lsu.resolve_lipsync_dims(1280, 720), (1280, 720))
-
-    def test_full_res_keeps_original(self):
-        self.assertEqual(
-            lsu.resolve_lipsync_dims(3840, 2160, full_res=True), (3840, 2160))
 
     def test_odd_source_even_aligned(self):
         self.assertEqual(lsu.resolve_lipsync_dims(3839, 2159), (1920, 1078))

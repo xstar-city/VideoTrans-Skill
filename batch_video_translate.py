@@ -6,7 +6,7 @@
 完成，避免模型反复加载/卸载。
 
 与 video_translate.py 的区别：
-    - 输入为目录（--input-dir）而非文件列表
+    - 输入为目录（命令行位置参数）而非文件列表
     - 递归扫描目录，自动发现视频文件
     - 校验：独立目录、目录名唯一、SRT 缺失警告
     - 视频时长统计 + 批量计时报告
@@ -335,30 +335,33 @@ def main():
                         '默认开启；传 --no-burn-logo 关闭。'
                         '打标会对视频流重编码（有 GPU 时走 NVENC 硬件加速），合成耗时会相应增加。')
     p.add_argument('--burn-logo-corner', choices=['auto', 'tr', 'br', 'bl', 'tl'], default='auto',
-                   help='水印角：auto=抽帧检测四角占用自动避让（默认，对角优先：无占用选 tr，'
+                   help='水印角：auto=抽帧检测四角占用自动避让（默认，对角优先：无占用选 br，'
                         '有占用优先选占用角的对角，原视频自带台标时不叠上去）；'
                         'tr/bl/br/tl=手动指定。仅 --burn-logo 开启时生效。')
     p.add_argument('--burn-logo-static', action='store_true',
                    help='水印整片常亮（旧行为）：关闭 60s 循环与弹出动画；'
                         '避让选角仍生效。仅 --burn-logo 开启时生效。')
+    p.add_argument('--burn-logo-image', type=Path, default=None,
+                   help='自定义水印图 PNG 路径：换成你自己的 logo（替代品牌默认图），'
+                        '避让选角、60s 循环与弹出动画规格不变；文件缺失直接报错。'
+                        '仅 --burn-logo 开启时生效，详见 品牌水印logo说明.md。')
 
     p.add_argument('--lipsync', '-l', action='store_true',
-                   help='每个翻译成片后追加口型对齐（TBDub 两阶段：压缩视频远程分析 → '
-                        '逐 span HD 片段远程生成 → 本地装配），输出'
-                        ' <原名>_translated_<语言>_lipsync.mp4。将自动上传压缩视频（480p/25fps）。'
-                        '交付分辨率默认长边 ≤1920（1080p 等比缩小），需原始画质时加 '
-                        '--lipsync-full-res。'
-                        '单条视频分析上限 300s（超出跳过该条口型），'
-                        '单条失败只警告并继续批量，结束时汇总失败清单，翻译成片照常交付。')
-    p.add_argument('--lipsync-full-rerun', action='store_true',
-                   help='口型对齐全量重做：删除全部口型片段、HD 切片与装配成片后强制重做'
+                   help='翻译成片后追加口型对齐（上传压缩视频远程分析归属 → 逐驱动窗切高清片段远程生成 → '
+                        '本地装配），输出 <原名>_translated_<语言>_lipsync.mp4，翻译成片不受影响。'
+                        '将自动上传压缩视频（480p/25fps，等同 -v 通道）。'
+                        '交付分辨率长边 ≤1920。单条视频分析上限 300s（超出跳过口型）；'
+                        '句级增量重跑，失败只警告并继续。默认关闭。')
+    p.add_argument('--lipsync-clear-cache', action='store_true',
+                   help='删除全部已缓存的口型产物（HD 切片、口型片段、装配成片及报告）后重做'
                         '（归属计划仍合法时复用，不重跑分析）。'
                         '仅 --lipsync 开启时生效。')
-    p.add_argument('--lipsync-full-res', action='store_true',
-                   help='口型对齐保留原分辨率（默认交付分辨率长边 ≤1920，1080p 等比缩小）；'
-                        '4K 等高分辨率素材生成内存开销大，仅确有原始画质需求时开启。'
+    p.add_argument('--lipsync-reanalyze', action='store_true',
+                   help='口型对齐重新分析归属计划：跳过计划复用判定，重跑远程分析；'
+                        '旧口型切片/片段全部作废并重新生成，装配成片自动重装配'
+                        '（分析约 1× 视频时长）。用于归属计划仍判可复用、'
+                        '但需按当前分析逻辑重出的场景。'
                         '仅 --lipsync 开启时生效。')
-
     # 连接目标：--local 直连本机服务端（调试用）；默认走云端调度器自动分配
     p.add_argument('--local', action='store_true',
                    help='连接本机服务端 http://localhost:8000（调试用）；'
@@ -464,9 +467,10 @@ def main():
             asr_reselect=args.asr_reselect,
             final_lufs=args.final_lufs,
             lipsync=args.lipsync,
-            lipsync_full_rerun=args.lipsync_full_rerun,
-            lipsync_full_res=args.lipsync_full_res,
+            lipsync_clear_cache=args.lipsync_clear_cache,
+            lipsync_reanalyze=args.lipsync_reanalyze,
             burn_logo=args.burn_logo,
+            burn_logo_image=args.burn_logo_image,
             burn_logo_corner=args.burn_logo_corner,
             burn_logo_hold=999999.0 if args.burn_logo_static else 60.0,
             burn_logo_pop=not args.burn_logo_static,
