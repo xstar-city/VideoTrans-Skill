@@ -82,10 +82,15 @@ def main():
                         '仅 --burn-logo 开启时生效，详见 品牌水印logo说明.md。')
     p.add_argument("--translation-models", default=",".join(DEFAULT_MODELS), help="翻译模型列表，以逗号分隔，按顺序依次尝试。同一模型可重复出现，重复=失败后用该模型再采样一次。默认使用与完整版相同的模型列表。")
     p.add_argument("--extra-translation-guideline", default=None, help="额外翻译指南文本文件路径")
+    p.add_argument('--replace-sub', action=argparse.BooleanOptionalAction,
+                   default=True,
+                   help='替换原视频烧录字幕（默认开；--no-replace-sub 关闭）：'
+                        '翻译前压缩上传做字幕分析拿源 SRT，翻译后擦除+客户端贴字')
     p.add_argument('--lipsync', '-l', action='store_true',
                    help='翻译成片后追加口型对齐（上传压缩视频远程分析归属 → 逐驱动窗切高清片段远程生成 → '
                         '本地装配），输出 <原名>_translated_<语言>_lipsync.mp4，翻译成片不受影响。'
-                        '将自动上传压缩视频（480p/25fps，等同 -v 通道）。'
+                        '将自动上传压缩视频：默认（--replace-sub 开启）压缩到 720p/25fps，'
+                        '--no-replace-sub 时 480p/25fps。'
                         '交付分辨率长边 ≤1920。单条视频分析上限 300s（超出跳过口型）；'
                         '句级增量重跑，失败只警告并继续。默认关闭。')
     p.add_argument('--lipsync-clear-cache', action='store_true',
@@ -165,6 +170,7 @@ def main():
             keep_server_files=args.keep_server_files,
             final_lufs=args.final_lufs,
             lipsync=args.lipsync,
+            replace_sub=args.replace_sub,
             lipsync_clear_cache=args.lipsync_clear_cache,
             lipsync_reanalyze=args.lipsync_reanalyze,
             burn_logo=args.burn_logo,

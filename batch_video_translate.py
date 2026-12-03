@@ -301,8 +301,9 @@ def main():
                    help='ASR 说话人切分模式: basic=ASR 自带说话人切分, precise=二次精细说话人切分（默认）')
     p.add_argument('--enable-visual-diarization', '-v', action=argparse.BooleanOptionalAction, default=False,
                    help='是否启用视觉辅助说话人切分（视觉 diarization）。默认关闭。'
-                        '关闭时本地抽 mp3 上传服务端（带宽友好）；'
-                        '开启时本地压缩视频到 480p/25fps 后上传，由服务端在 diarization 阶段结合人脸跟踪/嘴部运动等'
+                        '--no-replace-sub 且不开 --lipsync 时本地抽 mp3 上传服务端（带宽友好）；'
+                        '开启时压缩视频后上传（默认（--replace-sub 开启）720p/25fps，'
+                        '--no-replace-sub 时 480p/25fps），由服务端在 diarization 阶段结合人脸跟踪/嘴部运动等'
                         '视觉信号辅助说话人切分。最终合成视频仍使用本地高清原版。')
 
     p.add_argument('--translation-models', default=",".join(DEFAULT_MODELS),
@@ -346,10 +347,15 @@ def main():
                         '避让选角、60s 循环与弹出动画规格不变；文件缺失直接报错。'
                         '仅 --burn-logo 开启时生效，详见 品牌水印logo说明.md。')
 
+    p.add_argument('--replace-sub', action=argparse.BooleanOptionalAction,
+                   default=True,
+                   help='替换原视频烧录字幕（默认开；--no-replace-sub 关闭）：'
+                        '翻译前压缩上传做字幕分析拿源 SRT，翻译后擦除+客户端贴字')
     p.add_argument('--lipsync', '-l', action='store_true',
                    help='翻译成片后追加口型对齐（上传压缩视频远程分析归属 → 逐驱动窗切高清片段远程生成 → '
                         '本地装配），输出 <原名>_translated_<语言>_lipsync.mp4，翻译成片不受影响。'
-                        '将自动上传压缩视频（480p/25fps，等同 -v 通道）。'
+                        '将自动上传压缩视频：默认（--replace-sub 开启）压缩到 720p/25fps，'
+                        '--no-replace-sub 时 480p/25fps。'
                         '交付分辨率长边 ≤1920。单条视频分析上限 300s（超出跳过口型）；'
                         '句级增量重跑，失败只警告并继续。默认关闭。')
     p.add_argument('--lipsync-clear-cache', action='store_true',
@@ -467,6 +473,7 @@ def main():
             asr_reselect=args.asr_reselect,
             final_lufs=args.final_lufs,
             lipsync=args.lipsync,
+            replace_sub=args.replace_sub,
             lipsync_clear_cache=args.lipsync_clear_cache,
             lipsync_reanalyze=args.lipsync_reanalyze,
             burn_logo=args.burn_logo,

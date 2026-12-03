@@ -7,7 +7,9 @@
 调用链：
     video_translate.py
       ├── Step 1: extract_audio_ffmpeg()         # 本地 ffmpeg
-      │           # -v / --lipsync 任一开启：compress_video_for_upload() 压缩上传
+      │           # -v / --lipsync / --replace-sub 任一开启：compress_video_for_upload() 压缩上传
+      ├── Step 1.5: 字幕预分析（--replace-sub 默认开）——压缩视频远程 analyze →
+      │           segments/subtitle/ 计划/源 SRT/风格元数据（失败不阻断翻译）
       ├── Step 2: audio_translate.main()         # 直接调用（同进程，非 subprocess；
       │           经 resolve_server 解析服务端地址，云端调度器/--local 均在此解析）
       ├── Step 3: mux_audio_into_video()         # 本地 ffmpeg（视频画面不做任何伸缩）
@@ -55,6 +57,7 @@ from Common.video_utils import (
     mux_audio_into_video,
 )
 import lipsync_units as lsu
+import subtitle_union as subu
 from logo_vision_select import select_logo_corner
 from remote_client import resolve_server
 from client_env import load_client_env
@@ -96,8 +99,8 @@ def build_lipsync_output_path(out_video: Path) -> Path:
     return out_video.with_name(out_video.stem + "_lipsync.mp4")
 
 
-def _lipsync_wait(client, task_id: str) -> dict:
-    """等待远程口型任务完成；Ctrl+C 通知服务端取消后原样上抛（130 链路）。"""
+def _wait_remote_task(client, task_id: str) -> dict:
+    """等待远程任务完成；Ctrl+C 通知服务端取消后原样上抛（130 链路）。"""
     last_line = 0
 
     def on_progress(status_info):
@@ -122,25 +125,26 @@ def _lipsync_wait(client, task_id: str) -> dict:
         raise
 
 
-def _lipsync_run_script(client, task_id: str, script_args: list[str],
-                        label: str) -> None:
-    """执行 lipsync_stage.py 并等待成功；失败抛 RuntimeError（由调用方重试/告警）。
+def _run_remote_script(client, script_name: str, script_args: list[str],
+                       task_id: str, label: str) -> None:
+    """执行远程阶段脚本（如 lipsync_stage.py / subtitle_stage.py）并等待成功；
+    失败抛 RuntimeError（由调用方重试/告警）。
 
     Ctrl+C 在 run 与 wait 两个阶段都通知服务端取消：run 已在服务端启动
     脚本、客户端尚未进入 wait 的窗口内中断时，同样要取消服务端任务，
     否则节点上留孤儿任务占 GPU（409 一对一约束还会阻塞后续请求）。
     """
     try:
-        client.run("lipsync_stage.py", script_args, task_id=task_id)
+        client.run(script_name, script_args, task_id=task_id)
     except KeyboardInterrupt:
-        print(f"\n中断信号收到，正在取消服务端口型任务 {task_id}...")
+        print(f"\n中断信号收到，正在取消服务端任务 {task_id}...")
         try:
             client.cancel(task_id)
             print("  服务端任务已请求取消")
         except Exception as e:
             print(f"  [警告] 取消请求失败: {e}")
         raise
-    final_status = _lipsync_wait(client, task_id)
+    final_status = _wait_remote_task(client, task_id)
     return_code = final_status.get("return_code")
     if final_status.get("status") != "done" or \
             (return_code is not None and return_code != 0):
@@ -166,13 +170,14 @@ def _lipsync_try_download(client, task_id: str, remote_path: str,
         return False
 
 
-def _lipsync_download(client, task_id: str, remote_path: str,
-                      local_path: Path) -> None:
-    """口型产物原子下载：先落 `.part` 临时名，成功后 rename 到最终路径。
+def _atomic_download(client, task_id: str, remote_path: str,
+                     local_path: Path) -> None:
+    """产物原子下载：先落 `.part` 临时名，成功后 rename 到最终路径。
 
-    remote_client.download 直写最终路径，流中断会留半截文件——片段/计划的
-    幂等体系只看 mtime，半截文件会被误判已生成，因此 lipsync 产物
-    类下载（plan / 口型片段）统一走本包装；报告类尽力下载不在此列。
+    remote_client.download 直写最终路径，流中断会留半截文件——片段/计划/
+    字幕产物的幂等体系只看 mtime，半截文件会被误判已生成，因此各阶段
+    产物类下载（plan / 口型片段 / 字幕计划与源字幕）统一走本包装；
+    报告类尽力下载不在此列。
     """
     part_path = local_path.with_name(local_path.name + '.part')
     try:
@@ -245,7 +250,8 @@ def _lipsync_prepare_plan(client, task_id: str, dest_dir: str,
     client.upload(compressed_path, task_id=task_id, dest_path=remote_video)
     print(f"远程口型分析: {video_path.name}（归属链，GPU，约 1× 视频时长）...")
     try:
-        _lipsync_run_script(client, task_id, ["analyze", remote_video], "口型分析")
+        _run_remote_script(client, "lipsync_stage.py",
+                           ["analyze", remote_video], task_id, "口型分析")
     except Exception:
         _lipsync_try_download(client, task_id, remote_report,
                               lsu.plan_report_path(segments_dir))
@@ -265,7 +271,7 @@ def _lipsync_prepare_plan(client, task_id: str, dest_dir: str,
             f"旧口型切片/片段删除失败 {len(undeleted)} 个"
             f"（本轮跳过、meta 未写入，下轮重删）: {preview}")
 
-    _lipsync_download(client, task_id, _lipsync_remote_rel(
+    _atomic_download(client, task_id, _lipsync_remote_rel(
         dest_dir, lsu.LIPSYNC_DIRNAME, lsu.PLAN_FILENAME), local_path=plan_file)
     print(f"  归属计划已保存: {plan_file}")
     _lipsync_try_download(client, task_id, remote_report,
@@ -320,11 +326,11 @@ def _lipsync_generate_span(client, task_id: str, dest_dir: str, span: dict,
 
     client.upload(hd_slice, task_id=task_id, dest_path=remote_hd)
     print(f"  远程生成口型片段 span{idx:02d}（GPU 串行）...")
-    _lipsync_run_script(
-        client, task_id,
+    _run_remote_script(
+        client, "lipsync_stage.py",
         ["generate", remote_hd, remote_plan, str(idx), lang_dir_name, remote_clip],
-        f"口型片段 span{idx:02d} ")
-    _lipsync_download(client, task_id, remote_clip, local_path=clip_path)
+        task_id, f"口型片段 span{idx:02d} ")
+    _atomic_download(client, task_id, remote_clip, local_path=clip_path)
     report_ok = _lipsync_try_download(client, task_id, remote_clip + ".report.md",
                                       lsu.span_report_path(clip_path))
 
@@ -731,9 +737,147 @@ def _should_delete_translated_video(detail: dict | None,
 
 
 def _need_compressed_upload(enable_visual_diarization: bool,
-                            lipsync: bool) -> bool:
-    """Step 1 是否走压缩视频上传路径：-v 或 --lipsync 任一开启即上传压缩视频。"""
-    return enable_visual_diarization or lipsync
+                            lipsync: bool,
+                            replace_sub: bool = False) -> bool:
+    """Step 1 是否走压缩视频上传路径：-v / --lipsync / --replace-sub 任一开启
+    即上传压缩视频（替换原字幕需要压缩视频做字幕分析）。"""
+    return enable_visual_diarization or lipsync or replace_sub
+
+
+def _subtitle_prepare_stage(video_data: dict[Path, dict],
+                            skipped_videos: list[Path],
+                            server_url: str, *,
+                            task_id_dir: Path | None = None,
+                            use_gpu: bool = False,
+                            edit_rerun: bool = False) -> dict[Path, bool]:
+    """Step 1.5：字幕预分析（--replace-sub，翻译前一次/任务）。
+
+    逐视频（video_data 内有 upload 的；已存在成片的 skipped_videos 跳过）：
+    - 计划可复用（sidecar 口径版本 + 压缩件 md5 一致）→ 仅刷新服务端
+      source.srt 副本（幂等同内容覆盖），打印「字幕计划复用」；
+    - 需重析 → 压缩视频上传建任务（回传 task_id；一次运行共用一个任务，
+      task_id 回写全部输入目录的 .vt_task_id，Step 2 读到同一任务复用，
+      同名 dest 由服务端 size 比对跳过重复上传）→
+      远程 subtitle_stage.py analyze → 计划/源 SRT/风格元数据原子下载 →
+      写客户端陈旧判定 sidecar（subtitle-plan.meta.json）。
+    失败不阻断：任何异常告警后翻译照常进行，该视频 replace_sub 失效。
+    返回 {video_path: 是否生效}，供批次②③ 的擦除/装配阶段消费。
+    edit_rerun=True 直接返回（本地/服务端产物已在，Step 2 照常消费）。
+    """
+    from audio_translate import (_compute_dest_dir, _load_task_id,
+                                 _save_task_id_all)
+    from remote_client import RemoteScriptClient
+
+    effective: dict[Path, bool] = {}
+    if edit_rerun:
+        # 编辑重跑：服务端任务目录已有 source.srt，Step 2 照常消费
+        return effective
+
+    all_input_paths = list(video_data.keys())
+    if not all_input_paths:
+        return effective
+    # 运行级 task_id（对齐 audio_translate：一次运行共用一个任务）。
+    # 批量模式读统一标记文件；非批量模式要求各视频目录标记一致（全缺 =
+    # 新任务，全同 = 复用）。不一致/部分缺失时不介入，交由 Step 2
+    # audio_translate 显式报错，避免跨任务混写。
+    if task_id_dir is not None:
+        run_task_id = _load_task_id(all_input_paths[0], task_id_dir=task_id_dir)
+    else:
+        ids = [_load_task_id(p) for p in all_input_paths]
+        non_null = {i for i in ids if i}
+        if len(non_null) > 1 or (non_null and any(i is None for i in ids)):
+            print("[警告] .vt_task_id 不一致或部分缺失，跳过字幕预分析"
+                  "（翻译阶段会显式报错）")
+            return {p: False for p in all_input_paths}
+        run_task_id = non_null.pop() if non_null else None
+
+    try:
+        client = RemoteScriptClient(server_url)
+    except Exception as e:
+        # 初始化失败同属「字幕预分析不可用」：告警后照常翻译
+        print(f"[警告] 字幕预分析客户端初始化失败: {e}，"
+              f"替换原字幕不生效，翻译照常进行")
+        return effective
+    skipped_set = set(skipped_videos)
+    for video_path, data in video_data.items():
+        if video_path in skipped_set:
+            continue  # 成片已存在（本次翻译跳过），无需字幕预分析
+        analyze_source = Path(data["upload"])
+        if not analyze_source.is_file():
+            continue  # Step 1 抽取/压缩失败的视频已不在 video_data
+        try:
+            segments_dir = build_segments_dir(video_path)
+            plan_file = subu.plan_path(segments_dir)
+            plan, plan_err = subu.load_subtitle_plan(plan_file)
+            if plan is None:
+                print(f"  字幕计划不可用: {plan_err}")
+            meta = subu.load_plan_meta(subu.plan_meta_path(segments_dir))
+            source_md5 = lsu.compute_file_md5(analyze_source)
+            task_id = run_task_id
+            reason = subu.plan_staleness_reason(plan, meta, source_md5)
+            if reason is None and not task_id:
+                # 计划可复用但本地任务缺失：无任务可刷新 source.srt，须重建
+                reason = '本地任务 ID 缺失，需重建服务端任务'
+            dest_dir = _compute_dest_dir(video_path)
+            remote_sub_dir = f"{dest_dir}/segments/{subu.SUBTITLE_DIRNAME}"
+
+            if reason is None:
+                # 复用：刷新服务端 source.srt（B 链翻译输入；幂等同内容覆盖）
+                source_local = subu.source_srt_path(segments_dir)
+                if not source_local.is_file():
+                    raise RuntimeError(f"本地源字幕缺失: {source_local}")
+                client.upload(
+                    source_local, task_id=task_id,
+                    dest_path=f"{remote_sub_dir}/"
+                              f"{subu.SUBTITLE_SOURCE_SRT_FILENAME}")
+                print(f"  字幕计划复用: {video_path.name}")
+                effective[video_path] = True
+                continue
+
+            print(f"字幕计划需重新分析（{reason}）: {video_path.name}")
+            remote_video = f"{dest_dir}/{video_path.name}"
+            print(f"上传压缩视频做字幕分析: {analyze_source.name}...")
+            result = client.upload(analyze_source, task_id=task_id,
+                                   dest_path=remote_video)
+            task_id = result["task_id"]
+            # 首次建任务后回写全部输入目录：多输入共用同一任务（对齐
+            # audio_translate），避免 .vt_task_id 不一致导致 Step 2 报错
+            run_task_id = task_id
+            _save_task_id_all(all_input_paths, task_id, task_id_dir=task_id_dir)
+            print(f"远程字幕分析: {video_path.name}（GPU）...")
+            _run_remote_script(client, "subtitle_stage.py",
+                               ["analyze", remote_video], task_id, "字幕分析")
+            # 计划 + 源字幕为必需产物；风格元数据缺失是服务端合法态
+            # （analyze 已 WARN），贴字降级，不拖垮整步
+            _atomic_download(
+                client, task_id,
+                f"{remote_sub_dir}/{subu.SUBTITLE_PLAN_FILENAME}",
+                subu.plan_path(segments_dir))
+            _atomic_download(
+                client, task_id,
+                f"{remote_sub_dir}/{subu.SUBTITLE_SOURCE_SRT_FILENAME}",
+                subu.source_srt_path(segments_dir))
+            try:
+                _atomic_download(
+                    client, task_id,
+                    f"{remote_sub_dir}/{subu.SUBTITLE_STYLE_META_FILENAME}",
+                    subu.style_meta_path(segments_dir))
+            except Exception as e:
+                print(f"  [警告] 风格元数据下载失败（贴字将降级）: {e}")
+            subu.write_plan_meta(subu.plan_meta_path(segments_dir),
+                                 analyze_source)
+            print(f"  字幕计划已保存: {plan_file}")
+            effective[video_path] = True
+        except KeyboardInterrupt:
+            raise
+        except Exception as e:
+            print(f"[警告] 字幕分析失败 {video_path.name}: {e}，"
+                  f"替换原字幕不生效，翻译照常进行")
+            effective[video_path] = False
+    if effective:
+        ok = sum(1 for v in effective.values() if v)
+        print(f"--- 字幕预分析: 生效 {ok} / 失效 {len(effective) - ok} ---")
+    return effective
 
 
 # ============================================================
@@ -766,6 +910,7 @@ def process_video_pipeline(
     asr_reselect: bool = True,
     final_lufs: float = FINAL_AUDIO_LUFS,
     lipsync: bool = False,
+    replace_sub: bool = True,
     lipsync_clear_cache: bool = False,
     lipsync_reanalyze: bool = False,
     burn_logo: bool = True,
@@ -784,22 +929,27 @@ def process_video_pipeline(
         - 客户端只需把 final.mp3 mux 进原视频即可
 
     上传策略：
-        - enable_visual_diarization=False 且 lipsync=False（默认）：本地 ffmpeg 抽 mp3
-          -> 上传 mp3 给服务端，节省上传带宽（mp3 体积 ~ mp4 视频流的 1/10）。
-        - enable_visual_diarization 或 lipsync 任一开启：本地压缩视频
-          到 480p/25fps -> 上传压缩版给服务端（原名上传，保持 stem 一致）。
+        - enable_visual_diarization=False、lipsync=False、replace_sub=False：
+          本地 ffmpeg 抽 mp3 -> 上传 mp3 给服务端，节省上传带宽
+          （mp3 体积 ~ mp4 视频流的 1/10）。
+        - 任一开关开启：本地压缩视频 -> 上传压缩版给服务端（原名上传，
+          保持 stem 一致）。压缩口径按模式（--replace-sub 默认开）：
+          · 纯 -v / 纯 --lipsync（无 --replace-sub）：480p/25fps；
+          · --replace-sub 单开：720p/源帧率（字幕坐标契约：不改帧率帧数）；
+          · --replace-sub 与 -v/--lipsync 同开：720p/25fps（一份件两 analyze 共用）。
           -v 时供服务端在 diarization 阶段结合视觉信号辅助说话人切分；
-          --lipsync 时作音源 + 口型分析源（口型服务归属链在压缩原始视频上跑）。
-          压缩策略：短边 480px（与 S3FD minDetSize 对齐）、25fps、CRF 30，
-          体积约为原版的 1/5~1/10。最终合成视频仍使用本地高清原版。
+          --lipsync 时作音源 + 口型分析源（口型服务归属链在压缩原始视频上跑）；
+          --replace-sub 时作字幕分析源（翻译前预分析拿源 SRT）。
+          最终合成视频仍使用本地高清原版。
     """
     if burn_logo_image is not None and not burn_logo_image.is_file():
         raise ValueError(f"--burn-logo-image 水印图不存在: {burn_logo_image}")
     use_gpu = detect_gpu_available()
     gpu_status = "GPU 加速" if use_gpu else "CPU 模式"
-    # 上传路径选择：-v 或 --lipsync 任一开启 → 上传压缩视频；两者都不开 → 只传 mp3
+    # 上传路径选择：-v / --lipsync / --replace-sub 任一开启 → 上传压缩视频；
+    # 全都不开 → 只传 mp3
     upload_compressed_video = _need_compressed_upload(
-        enable_visual_diarization, lipsync)
+        enable_visual_diarization, lipsync, replace_sub)
     upload_mode = "上传视频" if upload_compressed_video else "上传音频"
     _log(f"处理 {len(video_paths)} 个视频文件... ({upload_mode}; 音轨合并: {gpu_status})")
 
@@ -891,22 +1041,83 @@ def process_video_pipeline(
             continue
 
         if upload_compressed_video:
-            # 压缩视频后上传（短边 480p / 25fps / CRF 30），节省上传带宽
+            # 压缩视频后上传，节省上传带宽。压缩口径矩阵（--replace-sub 默认开）：
+            #   纯 -v / 纯 --lipsync（无 --replace-sub）：480p/25fps（现状）
+            #   --replace-sub 单开：720p/源帧率（字幕坐标契约：不改帧率帧数）
+            #   --replace-sub 与 -v/--lipsync 同开：720p/25fps（一份件两 analyze 共用）
             # -v：服务端 diarization 阶段结合视觉信号切分说话人；
-            # --lipsync：服务端只把压缩视频当音源 + 口型
-            # 分析源（口型服务 analyze 在压缩原始视频上跑归属链）
+            # --lipsync：压缩视频作音源 + 口型分析源；
+            # --replace-sub：压缩视频作字幕分析源（翻译前预分析拿源 SRT）。
             # 最终合成视频仍使用本地高清原版（Step 3/4 中 mux/装配使用 video_path）
             compressed_path = build_compressed_upload_path(video_path)
+            # 原视频视频流探测一次：短边供「不放大」期望口径，单开模式复用
+            # 同一结果取源帧率（避免重复 ffprobe）
+            try:
+                source_info = lsu.probe_video_stream(video_path)
+            except Exception as e:
+                source_info = None
+                print(f"[警告] 原视频探测失败，压缩件复用按目标短边判定: {e}")
+
+            # 本任务期望的压缩口径（按模式矩阵；复用判断与压缩共用同一组值）
+            target_short_side, target_fps, fps_note = 480, 25, "25fps"
+            if replace_sub:
+                target_short_side = 720
+                if not (enable_visual_diarization or lipsync):
+                    # 字幕单开：口径 = 源帧率（坐标基准 = 分析视频自身帧域）
+                    source_fps = (int(round(source_info['fps']))
+                                  if source_info is not None else 0)
+                    if source_fps > 0:
+                        target_fps = source_fps
+                        fps_note = f"源帧率 {source_fps}fps"
+                    else:
+                        print("[警告] 源帧率不可用，按 25fps 压缩")
+
+            # 期望短边：镜像 compress_video_for_upload 的「不放大」语义——源
+            # 短边小于目标时产物保持原分辨率。原视频探测失败（罕见）维持
+            # 目标短边，复用判断会判不符并重压一次（可接受）。
+            source_short = (min(source_info['width'], source_info['height'])
+                            if source_info is not None else 0)
+            expected_short = (min(target_short_side, source_short)
+                              if source_short > 0 else target_short_side)
+            short_note = ("（短边不放大）"
+                          if expected_short < target_short_side else "")
+
+            # 复用判断：mtime 新于原视频且口径一致才复用。老任务遗留不同口径
+            # 的压缩件（如 480p/25）被换模式复用，会让字幕 plan 帧域与切片
+            # 帧域错位，必须重压。帧率容差 0.5 吸收编码器帧率记法差：源
+            # 29.97fps round 成 30 传入压缩，产物 r_frame_rate 常为
+            # 30000/1001=29.97。
+            reuse_compressed = False
             if compressed_path.exists() and \
                     compressed_path.stat().st_mtime >= video_path.stat().st_mtime:
+                try:
+                    comp_info = lsu.probe_video_stream(compressed_path)
+                    actual_short = min(comp_info['width'],
+                                       comp_info['height'])
+                    actual_fps = comp_info['fps']
+                    if actual_short == expected_short and \
+                            abs(actual_fps - target_fps) <= 0.5:
+                        reuse_compressed = True
+                    else:
+                        print(f"[压缩件口径不符：实际 {actual_short}p/"
+                              f"{actual_fps:g}fps，期望 {expected_short}p/"
+                              f"{target_fps}fps，重新压缩]")
+                except Exception as e:
+                    print(f"[压缩件探测失败：{e}，重新压缩]")
+            if reuse_compressed:
                 print(f"压缩视频已存在: {compressed_path.name}，跳过压缩。")
             else:
-                # 含「压缩件旧于原视频」场景：原视频同名替换后须重新压缩，
-                # 否则口型分析 md5 判据失真（与 Step 4 内同款口径）
+                # 重压路径：含「压缩件旧于原视频」与「口径不符」两种场景；
+                # 原视频同名替换后不重压会让 md5 判据失真（同 Step 4 口径）
                 try:
-                    print(f"压缩视频到 480p: {video_path.name}...")
+                    print(f"压缩视频到 {expected_short}p/{fps_note}{short_note}: "
+                          f"{video_path.name}...")
+                    # 传入目标短边（「短边不放大」由函数内部按源短边处理）
                     compress_video_for_upload(
-                        video_path, compressed_path, use_gpu=use_gpu,
+                        video_path, compressed_path,
+                        target_short_side=target_short_side,
+                        target_fps=target_fps,
+                        use_gpu=use_gpu,
                     )
                     orig_size = video_path.stat().st_size / (1024 * 1024)
                     comp_size = compressed_path.stat().st_size / (1024 * 1024)
@@ -917,8 +1128,10 @@ def process_video_pipeline(
             video_data[video_path] = {"upload": compressed_path}
             if enable_visual_diarization:
                 print(f"视觉 diarization 已启用，将上传压缩视频: {compressed_path.name}")
-            else:
+            elif lipsync:
                 print(f"口型对齐已启用，将上传压缩视频（音源 + 口型分析源）: {compressed_path.name}")
+            else:
+                print(f"字幕替换已启用，将上传压缩视频（字幕分析源）: {compressed_path.name}")
         else:
             # 默认行为：本地抽 mp3
             mp3_path = video_path.with_suffix(".mp3")
@@ -936,6 +1149,16 @@ def process_video_pipeline(
 
     _log(f"Step 1 完成，耗时 {_format_duration(time.perf_counter() - step_start)}")
     step_start = time.perf_counter()
+
+    # ── Step 1.5: 字幕预分析（--replace-sub）────────────────
+    # 翻译前：压缩视频上传建任务 → subtitle analyze → 计划/源 SRT/风格元数据
+    # 落本地；Step 2 服务端翻译链消费 source.srt。失败一律告警后继续翻译
+    # （该视频 replace_sub 失效）。函数返回 {video_path: 是否生效}，
+    # 批次②③ 的擦除/装配阶段在此接收该映射。
+    if replace_sub:
+        _subtitle_prepare_stage(
+            video_data, skipped_videos, server_url,
+            task_id_dir=task_id_dir, use_gpu=use_gpu, edit_rerun=edit_rerun)
 
     # ── Step 2: 远程音频翻译（直接调用 audio_translate.main()）──
     # 注意：不使用 subprocess，否则 Windows 下 Ctrl+C 无法传递给子进程
@@ -1277,8 +1500,9 @@ def main():
     p.add_argument('--asr-mode', choices=['basic', 'precise'], default='precise', help='ASR 说话人切分模式: basic=ASR 自带说话人切分, precise=二次精细说话人切分（默认）')
     p.add_argument('--enable-visual-diarization', '-v', action=argparse.BooleanOptionalAction, default=False,
                    help='是否启用视觉辅助说话人切分（视觉 diarization）。默认关闭。'
-                        '关闭时本地抽 mp3 上传服务端（带宽友好）；'
-                        '开启时本地压缩视频到 480p/25fps 后上传，由服务端在 diarization 阶段结合人脸跟踪/嘴部运动等'
+                        '--no-replace-sub 且不开 --lipsync 时本地抽 mp3 上传服务端（带宽友好）；'
+                        '开启时压缩视频后上传（默认（--replace-sub 开启）720p/25fps，'
+                        '--no-replace-sub 时 480p/25fps），由服务端在 diarization 阶段结合人脸跟踪/嘴部运动等'
                         '视觉信号辅助说话人切分。最终合成视频仍使用本地高清原版。')
 
     p.add_argument('--translation-models', default=",".join(DEFAULT_MODELS), help='翻译模型列表，以逗号分隔，按顺序依次尝试。同一模型可重复出现，重复=失败后用该模型再采样一次。空值使用默认模型。理论上可接任意模型，未来可拓展。')
@@ -1324,10 +1548,15 @@ def main():
                         '避让选角、60s 循环与弹出动画规格不变；文件缺失直接报错。'
                         '仅 --burn-logo 开启时生效，详见 品牌水印logo说明.md。')
 
+    p.add_argument('--replace-sub', action=argparse.BooleanOptionalAction,
+                   default=True,
+                   help='替换原视频烧录字幕（默认开；--no-replace-sub 关闭）：'
+                        '翻译前压缩上传做字幕分析拿源 SRT，翻译后擦除+客户端贴字')
     p.add_argument('--lipsync', '-l', action='store_true',
                    help='翻译成片后追加口型对齐（上传压缩视频远程分析归属 → 逐驱动窗切高清片段远程生成 → '
                         '本地装配），输出 <原名>_translated_<语言>_lipsync.mp4，翻译成片不受影响。'
-                        '将自动上传压缩视频（480p/25fps，等同 -v 通道）。'
+                        '将自动上传压缩视频：默认（--replace-sub 开启）压缩到 720p/25fps，'
+                        '--no-replace-sub 时 480p/25fps。'
                         '交付分辨率长边 ≤1920。单条视频分析上限 300s（超出跳过口型）；'
                         '句级增量重跑，失败只警告并继续。默认关闭。')
     p.add_argument('--lipsync-clear-cache', action='store_true',
@@ -1423,6 +1652,7 @@ def main():
             asr_reselect=args.asr_reselect,
             final_lufs=args.final_lufs,
             lipsync=args.lipsync,
+            replace_sub=args.replace_sub,
             lipsync_clear_cache=args.lipsync_clear_cache,
             lipsync_reanalyze=args.lipsync_reanalyze,
             burn_logo=args.burn_logo,
