@@ -17,6 +17,8 @@
       │           # --burn-logo-corner 指定/避让选角、--burn-logo-static 旧行为整片常亮、--burn-logo-image 自定义图
       └── Step 4: lipsync（可选）—— 压缩视频远程分析（归属计划）→
                   逐 span HD 片段远程生成口型片段 → 本地装配 _lipsync 成片
+                  （--replace-sub 同开且字幕计划有效时走并集容器：切容器→
+                  容器级擦除→逐容器逐语言生成→装配；否则现行 span 路径）
 
 依赖：
     - ffmpeg / ffprobe 在 PATH 中可用
@@ -31,8 +33,12 @@
 from __future__ import annotations
 
 import argparse
+import json
+import re
 import shutil
+import subprocess
 import sys
+import tempfile
 import time
 from datetime import datetime
 from pathlib import Path
@@ -68,6 +74,21 @@ load_client_env()
 
 # 品牌水印 logo 资产路径（默认水印图：透明底白标 + 描边 + 投影）
 BRAND_LOGO_PATH = Path(__file__).resolve().parent / "assets" / "brand" / "videotrans_logo_white_shadow.png"
+
+# 客户端本地字幕字体目录（贴字渲染用；字体包不入库，部署方放置——缺失时
+# 本语言跳过贴字并告警，装配照常出片）
+FONTS_DIR = Path(__file__).resolve().parent / "fonts"
+
+# 双开并集阶段命名族（与服务端 subtitle_stage.py / B 链产物对齐；客户端本地
+# 定义，不 import 服务端常量）
+_RENDER_READY_SRT_FILENAME = "render_ready.srt"
+_SUBTITLE_ERASE_RESULT_FILENAME = "subtitle-erase-result.json"
+_SUBTITLE_CLIPS_MAP_FILENAME = "subtitle-clips-map.json"
+# 生成输入类别凭据（纯客户端 sidecar，不上传不同步）：记录每个口型版容器
+# 上次生成所用输入是「erased（擦除成功容器）」还是「original（原容器）」
+_UNION_INPUTS_FILENAME = "union-inputs.json"
+# 服务端上传容器文件名形态（{video}_u{NN}_hd.<容器后缀>）：清理旧任务残留
+_UNION_CONTAINER_NAME_RE = re.compile(r"_u\d{2,}_hd\.[^.]+$")
 
 
 # ============================================================
@@ -126,9 +147,14 @@ def _wait_remote_task(client, task_id: str) -> dict:
 
 
 def _run_remote_script(client, script_name: str, script_args: list[str],
-                       task_id: str, label: str) -> None:
+                       task_id: str, label: str, *,
+                       ok_codes: tuple[int, ...] = (0,)) -> None:
     """执行远程阶段脚本（如 lipsync_stage.py / subtitle_stage.py）并等待成功；
     失败抛 RuntimeError（由调用方重试/告警）。
+
+    ok_codes：视为成功的返回码集合。默认仅 0；部分成功有独立返回码的阶段
+    （如字幕容器批量抹除的 8 = 部分容器失败）可用它避免整命令判失败，
+    失败明细由调用方读对账文件处理。
 
     Ctrl+C 在 run 与 wait 两个阶段都通知服务端取消：run 已在服务端启动
     脚本、客户端尚未进入 wait 的窗口内中断时，同样要取消服务端任务，
@@ -147,7 +173,7 @@ def _run_remote_script(client, script_name: str, script_args: list[str],
     final_status = _wait_remote_task(client, task_id)
     return_code = final_status.get("return_code")
     if final_status.get("status") != "done" or \
-            (return_code is not None and return_code != 0):
+            (return_code is not None and return_code not in ok_codes):
         raise RuntimeError(
             f"{label}未成功（status={final_status.get('status')}, "
             f"return_code={return_code}）"
@@ -516,6 +542,745 @@ def _lipsync_process_language(client, task_id: str, dest_dir: str,
     return gen, skipped_n, failed_n + 1
 
 
+# ── 双开并集（字幕∪口型，容器进出）────────────────────────────
+# 模式判断只在本层（客户端编排）：两服务薄壳按自身契约收容器/窗，互不感知
+# 「双开」。装配 = 三件现有函数组合（build_cover_pieces/build_concat_filter
+# → burn_subtitles → mux_audio_into_video），不写新滤镜链。
+
+def _union_container_reuse_ok(container: Path, component: dict,
+                              video_path: Path,
+                              target_wh: tuple[int, int]) -> bool:
+    """本地并集容器可复用判据：存在、不旧于原片、帧数==分量声明、分辨率==交付。"""
+    if not container.is_file() or \
+            container.stat().st_mtime < video_path.stat().st_mtime:
+        return False
+    try:
+        info = lsu.probe_video_stream(container)
+    except Exception:
+        return False
+    frames = info['nb_frames'] or lsu.count_video_frames(container)
+    return frames == component['n_frames'] and \
+        (info['width'], info['height']) == target_wh
+
+
+def _union_clear_remote_containers(client, task_id: str,
+                                   remote_sub_dir: str) -> None:
+    """清理服务端旧上传容器（上次中断/改计划残留）。
+
+    erase_batch_containers 对「容器目录 vs 容器清单」严格一一对应，旧残留
+    会被显式拒单；这里先尽力删除同名族视频文件（仅 `*_u{NN}_hd.*`）。
+    """
+    try:
+        listing = client.list_files(task_id, sub_dir=remote_sub_dir)
+    except Exception as e:
+        print(f"  [警告] 服务端容器目录列举失败（跳过清理）: {e}")
+        return
+    stale = [f"{remote_sub_dir}/{item['name']}"
+             for item in listing.get('items', [])
+             if item.get('type') != 'dir'
+             and _UNION_CONTAINER_NAME_RE.search(item.get('name', ''))]
+    if not stale:
+        return
+    try:
+        client.delete_files(task_id, stale)
+        print(f"  已清理服务端旧上传容器 {len(stale)} 个")
+    except Exception as e:
+        print(f"  [警告] 服务端旧上传容器清理失败: {e}")
+
+
+def _union_erase_all_done(segments_dir: Path, video_stem: str) -> bool:
+    """上次容器级擦除是否全部成功（擦除结果凭据）。
+
+    期望容器 = 并集清单（union-manifest.json）中 has_segments 分量的上传
+    容器 `{stem}_u{NN:02d}_hd`（与 subu.container_hd_path 生成端一致）。
+    对账 json（subtitle-erase-result.json）按 clip_file 去后缀比对容器名：
+    全部期望容器 state=='done' 且 output 非空才判就绪；清单缺失 / 对账
+    缺失 / 解析失败 / 期望容器缺失或非 done / 对账里任一条目非 done →
+    False。空期望集（纯口型容器无擦除）→ True。
+    """
+    try:
+        manifest = json.loads(subu.union_manifest_path(segments_dir)
+                              .read_text(encoding='utf-8'))
+        if not isinstance(manifest, dict):
+            return False  # 清单顶层非对象：按损坏处理
+        expected: set[str] = set()
+        for comp in manifest.get('components') or []:
+            if not comp.get('has_segments'):
+                continue
+            idx = comp.get('index')
+            if not isinstance(idx, int):
+                return False
+            expected.add(subu.container_hd_path(
+                segments_dir, video_stem, idx).stem)
+    except Exception:
+        return False  # 清单缺失/损坏：无「已擦除」凭据
+    if not expected:
+        return True  # 纯口型容器：无擦除环节
+    result_path = (segments_dir / subu.SUBTITLE_DIRNAME /
+                   _SUBTITLE_ERASE_RESULT_FILENAME)
+    try:
+        payload = json.loads(result_path.read_text(encoding='utf-8'))
+        if not isinstance(payload, dict):
+            return False  # 对账顶层非对象：按解析失败处理
+        done: set[str] = set()
+        for entry in payload.get('containers') or []:
+            if not isinstance(entry, dict):
+                return False  # 条目非对象：按解析失败处理
+            clip_file = entry.get('clip_file')
+            if not clip_file:
+                return False  # 条目缺 clip_file：视同解析失败
+            # 对账里任一非 done 条目（含不在期望集的）即判未就绪
+            if entry.get('state') != 'done' or not entry.get('output'):
+                return False
+            done.add(Path(clip_file).stem)
+    except Exception:
+        return False  # 对账缺失/解析失败：判未就绪
+    return expected.issubset(done)
+
+
+def _union_products_ready(video_path: Path, segments_dir: Path, plan: dict,
+                          target_codes: list[str],
+                          target_wh: tuple[int, int],
+                          logo_png: Path | None) -> bool:
+    """全部目标语言的并集成片是否已就绪（免重复切容器/擦除/生成）。
+
+    判定：该语言翻译成片存在且并集成片存在、mtime 新于计划/字幕计划/
+    风格元数据/渲染就绪 SRT/原片/final.mp3/logo 与现存容器、分辨率与总
+    帧数符合交付口径，且上次容器级擦除全部成功（擦除结果凭据，防「某
+    容器擦除失败 → 这次成功」被 mtime 闸误判已就绪永远跳过）。翻译成片
+    缺失的语言本次无工作，不计为「未就绪」。
+    """
+    n_total = (plan.get('analysis') or {}).get('n_total_frames')
+    if not isinstance(n_total, int) or n_total <= 0:
+        return False
+    erase_done = _union_erase_all_done(segments_dir, video_path.stem)
+    if not erase_done:
+        # 首轮无任何凭据时不提示（避免误导）；有上一轮痕迹才提示重试
+        if subu.union_manifest_path(segments_dir).is_file() or \
+                (segments_dir / subu.SUBTITLE_DIRNAME /
+                 _SUBTITLE_ERASE_RESULT_FILENAME).is_file():
+            print("[提示] 上次擦除未全部成功，本次重试")
+    plan_file = lsu.plan_path(segments_dir)
+    sub_plan_file = subu.plan_path(segments_dir)
+    style_meta = subu.style_meta_path(segments_dir)
+    containers = sorted(subu.subtitle_dir(segments_dir).glob('*_u*_hd.*'))
+    any_work = not erase_done
+    for code in target_codes:
+        out_video = build_translated_output_path(video_path, video_path, code)
+        if not out_video.exists():
+            continue  # 该语言本次不产出
+        lang_dir_name = get_language_dir_name(code)
+        final_audio = segments_dir / lang_dir_name / FINAL_AUDIO_FILENAME
+        product = build_lipsync_output_path(out_video)
+        # 并集模式标记：该语言存在口型版容器（纯口型 span 路径不产此族），
+        # 防「先纯口型、后开替换字幕」时把旧 span 成片误判为已就绪
+        lang_clips = list(
+            (segments_dir / lang_dir_name / lsu.LIPSYNC_DIRNAME)
+            .glob('*_u[0-9]*.mp4'))
+        if not product.exists() or not final_audio.exists() or not lang_clips:
+            any_work = True
+            continue
+        refs = [plan_file, sub_plan_file, style_meta,
+                segments_dir / lang_dir_name / _RENDER_READY_SRT_FILENAME,
+                video_path, final_audio, logo_png, *containers]
+        refs = [f for f in refs if f is not None and f.exists()]
+        if not refs or product.stat().st_mtime <= max(
+                f.stat().st_mtime for f in refs):
+            any_work = True
+            continue
+        try:
+            info = lsu.probe_video_stream(product)
+            frames = info['nb_frames'] or lsu.count_video_frames(product)
+        except Exception:
+            any_work = True
+            continue
+        if (info['width'], info['height']) != target_wh or \
+                abs(frames - n_total) > 1:
+            any_work = True
+    return not any_work
+
+
+def _union_prepare(client, task_id: str, dest_dir: str, video_path: Path,
+                   segments_dir: Path, plan: dict, spans: list[dict],
+                   target_wh: tuple[int, int],
+                   orig_dims: tuple[int, int] | None) -> dict | None:
+    """双开并集：算分量 → 切容器 → 上传 → 容器级擦除 → 返回编排上下文。
+
+    字幕 plan 缺失/陈旧/零检出/帧域闸异常 → 告警返回 None（调用方退化
+    现行 span 精确路径）。擦除失败不退化——按设计稿 §4.5：生成输入回退
+    已上传原容器（字幕残留可见、入告警）。
+    """
+    sub_plan_file = subu.plan_path(segments_dir)
+    sub_plan, plan_err = subu.load_subtitle_plan(sub_plan_file)
+    if sub_plan is None:
+        print(f"[警告] 字幕计划不可用（{plan_err}），替换原字幕不生效，"
+              f"退化为纯口型路径")
+        return None
+    if not (sub_plan.get('segments') or []):
+        print("[提示] 字幕计划零检出（空 segments），退化为纯口型路径")
+        return None
+    # 预分析有效性：sidecar 口径/版本不符（Step 1.5 失败等）→ 不消费该计划
+    stale = subu.plan_staleness_reason(
+        sub_plan, subu.load_plan_meta(subu.plan_meta_path(segments_dir)), None)
+    if stale is not None:
+        print(f"[警告] 字幕计划陈旧（{stale}），退化为纯口型路径")
+        return None
+    try:
+        n_total = plan['analysis']['n_total_frames']
+        components = subu.compute_union_components(sub_plan, spans, n_total)
+    except Exception as e:
+        # 帧域闸 ValueError / plan 缺 n_total_frames 的 TypeError 等一律退化
+        print(f"[警告] 并集分量计算失败（{e}），退化为纯口型路径")
+        return None
+    if not components:
+        print("[提示] 并集分量为空，退化为纯口型路径")
+        return None
+
+    scale_wh = target_wh if orig_dims != target_wh else None
+    try:
+        # 容器内容有效性：仅当上一次并集清单的计划指纹与全部分量帧域与本次
+        # 完全一致才允许按文件复用（subtitle plan 重析/分量边界变化 = 旧容器
+        # 内容错位，一律重切；「旧数据零兼容」）
+        plan_fp = str(sub_plan.get('video_fingerprint') or '')
+        grid_ok = False
+        try:
+            prev_manifest = json.loads(
+                subu.union_manifest_path(segments_dir).read_text(encoding='utf-8'))
+            prev_comps = prev_manifest.get('components') or []
+            grid_ok = (
+                prev_manifest.get('subtitle_plan_fingerprint') == plan_fp
+                and len(prev_comps) == len(components)
+                and all(int(pc.get('f0', -1)) == c['f0']
+                        and int(pc.get('f1', -2)) == c['f1']
+                        for pc, c in zip(prev_comps, components)))
+        except Exception:
+            grid_ok = False
+        stale = [
+            comp for comp in components
+            if not grid_ok or not _union_container_reuse_ok(
+                subu.container_hd_path(segments_dir, video_path.stem,
+                                       comp['index']),
+                comp, video_path, target_wh)
+        ]
+        if stale:
+            print(f"  切并集容器 {len(stale)} 个（{video_path.name}，"
+                  f"25fps 交付分辨率，帧数钉死）...")
+            subu.cut_union_containers(video_path, stale, segments_dir,
+                                      video_path.stem, scale_wh=scale_wh)
+        containers = [
+            subu.container_hd_path(segments_dir, video_path.stem, comp['index'])
+            for comp in components
+        ]
+    except Exception as e:
+        print(f"[警告] 并集容器切割失败（{e}），退化为纯口型路径")
+        return None
+
+    # 并集清单（纯客户端产物，服务端零消费；同时充当容器内容有效性凭据，
+    # 须在容器切割成功之后写——失败不留「已就绪」假象）
+    try:
+        union_manifest = subu.build_union_manifest(
+            components, plan_fp, str(plan.get('payload_fingerprint') or ''))
+        subu.union_manifest_path(segments_dir).write_text(
+            json.dumps(union_manifest, ensure_ascii=False, indent=2),
+            encoding='utf-8')
+    except Exception as e:
+        print(f"  [警告] 并集清单落盘失败（不影响主流程）: {e}")
+
+    remote_sub_dir = _lipsync_remote_rel(dest_dir, subu.SUBTITLE_DIRNAME)
+    remote_plan = f"{remote_sub_dir}/{subu.SUBTITLE_PLAN_FILENAME}"
+    remote_out_dir = f"{remote_sub_dir}/erased"
+    remote_clips_map = f"{remote_sub_dir}/{_SUBTITLE_CLIPS_MAP_FILENAME}"
+    # 擦除前置：plan 幂等补传（计划复用/任务重建时服务端 workspace 可能缺 plan）
+    try:
+        client.upload(sub_plan_file, task_id=task_id, dest_path=remote_plan)
+    except Exception as e:
+        print(f"[警告] 字幕计划补传失败（{e}），退化为纯口型路径")
+        return None
+
+    # 含字幕段的容器才提交擦除（无字幕段的容器由调用方不提交，服务契约
+    # 拒空清单）
+    erase_components = [c for c in components if c['has_segments']]
+    clips_map = {"clips": [
+        {"clip_file": containers[c['index']].name,
+         "clip_start_frame": c['clip_start_frame']}
+        for c in erase_components]}
+    clips_map_file = (segments_dir / subu.SUBTITLE_DIRNAME /
+                      _SUBTITLE_CLIPS_MAP_FILENAME)
+    clips_map_file.write_text(
+        json.dumps(clips_map, ensure_ascii=False, indent=2), encoding='utf-8')
+
+    _union_clear_remote_containers(client, task_id, remote_sub_dir)
+    uploaded: dict[int, str] = {}
+    erase_failed = False
+    if erase_components:
+        # 上传失败重试一次（镜像 span 路径重试环）；两次仍失败才退化纯口型
+        for attempt in (1, 2):
+            try:
+                for comp in erase_components:
+                    container = containers[comp['index']]
+                    rel = f"{remote_sub_dir}/{container.name}"
+                    client.upload(container, task_id=task_id, dest_path=rel)
+                    uploaded[comp['index']] = rel
+                client.upload(clips_map_file, task_id=task_id,
+                              dest_path=remote_clips_map)
+                break
+            except Exception as e:
+                if attempt == 2:
+                    print(f"[警告] 并集容器上传失败（{e}），退化为纯口型路径")
+                    return None
+                print(f"  [提示] 并集容器上传第 1 次失败（{e}），重试一次")
+
+        # 容器级擦除：部分失败（返回码 8）不中断；命令级失败也继续（回退原容器）
+        print(f"远程字幕擦除: {video_path.name}"
+              f"（{len(erase_components)} 个含字幕容器）...")
+        try:
+            _run_remote_script(
+                client, "subtitle_stage.py",
+                ["erase_batch_containers", remote_sub_dir, remote_plan,
+                 remote_out_dir, remote_clips_map],
+                task_id, "字幕擦除", ok_codes=(0, 8))
+        except KeyboardInterrupt:
+            raise
+        except Exception as e:
+            erase_failed = True
+            print(f"[警告] 字幕容器擦除失败（{e}）——生成输入回退原容器，"
+                  f"残留字幕可见")
+
+    # 对账文件（命令失败时也可能留下部分结果：尽力取）。先删旧本地对账，
+    # 防下载失败时误读上一轮结果（旧数据零兼容）
+    result_path = (segments_dir / subu.SUBTITLE_DIRNAME /
+                   _SUBTITLE_ERASE_RESULT_FILENAME)
+    try:
+        result_path.unlink(missing_ok=True)
+    except OSError:
+        pass
+    try:
+        _atomic_download(client, task_id,
+                         f"{remote_out_dir}/{_SUBTITLE_ERASE_RESULT_FILENAME}",
+                         result_path)
+    except Exception as e:
+        if not erase_failed:
+            print(f"  [警告] 擦除对账文件下载失败（按原容器回退）: {e}")
+
+    erased: dict[int, str] = {}
+    if result_path.is_file():
+        try:
+            payload = json.loads(result_path.read_text(encoding='utf-8'))
+            name_to_index = {containers[c['index']].name: c['index']
+                             for c in components}
+            for entry in payload.get('containers') or []:
+                clip_file = entry.get('clip_file')
+                idx = name_to_index.get(clip_file)
+                if idx is None:
+                    continue
+                if entry.get('state') == 'done' and entry.get('output'):
+                    erased[idx] = f"{remote_out_dir}/{entry['output']}"
+                else:
+                    print(f"  [警告] 容器 {clip_file} 擦除未成功"
+                          f"（{entry.get('reason') or '无原因'}）——"
+                          f"生成输入回退原容器")
+        except Exception as e:
+            print(f"  [警告] 擦除对账文件解析失败（按原容器回退）: {e}")
+
+    gen_input: dict[int, str] = {}
+    for comp in components:
+        idx = comp['index']
+        if idx in erased:
+            gen_input[idx] = erased[idx]
+        elif idx in uploaded:
+            gen_input[idx] = uploaded[idx]  # 擦除失败/被跳过 → 原容器
+    return {
+        'components': components,
+        'containers': containers,
+        'n_total': int(n_total),
+        'orig_dims': orig_dims,
+        'remote_sub_dir': remote_sub_dir,
+        'remote_out_dir': remote_out_dir,
+        'erased': erased,
+        'gen_input': gen_input,
+        'uploaded': uploaded,        # 擦除用上传件（供清理）
+        'uploaded_extra': {},        # 纯口型容器按需上传件（供清理）
+        'extra_files': [remote_clips_map],
+    }
+
+
+def _union_cleanup_server(client, task_id: str, ctx: dict) -> None:
+    """归档瘦身：删上传容器/擦除容器/容器清单远端件（尽力而为，失败仅告警）。"""
+    remote_files = list(ctx['uploaded'].values()) + \
+        list(ctx['uploaded_extra'].values()) + \
+        list(ctx['erased'].values()) + list(ctx.get('extra_files') or [])
+    if not remote_files:
+        return
+    try:
+        client.delete_files(task_id, remote_files)
+    except Exception as e:
+        print(f"  [警告] 服务端并集容器临时文件删除失败: {e}")
+
+
+def _validate_union_output(path: Path, n_total_frames: int,
+                           target_wh: tuple[int, int]) -> str | None:
+    """并集成片验收（沿用现行口径）：音轨 / 帧率 / 分辨率 / 总帧数。"""
+    try:
+        info = lsu.probe_video_stream(path)
+    except RuntimeError as exc:
+        return str(exc)
+    if not lsu.probe_has_audio(path):
+        return "产物缺音轨"
+    if abs(info['fps'] - lsu.WORK_FPS) > 0.01:
+        return f"帧率 {info['fps']:.3f} != {lsu.WORK_FPS}"
+    if (info['width'], info['height']) != (target_wh[0], target_wh[1]):
+        return (f"分辨率 {info['width']}x{info['height']} != 交付分辨率 "
+                f"{target_wh[0]}x{target_wh[1]}")
+    frames = info['nb_frames'] or lsu.count_video_frames(path)
+    if abs(frames - n_total_frames) > 1:
+        return f"总帧数 {frames} != plan 声明 {n_total_frames}（±1 容差）"
+    return None
+
+
+def _run_ffmpeg(args: list[str]) -> None:
+    """执行 ffmpeg，失败抛 RuntimeError（带 stderr 尾部）。"""
+    result = subprocess.run(
+        ['ffmpeg', '-y', *args],
+        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+        text=True, encoding='utf-8', errors='ignore',
+    )
+    if result.returncode != 0:
+        raise RuntimeError(f"ffmpeg 失败: {(result.stderr or '')[-300:]}")
+
+
+def _assemble_union_video(original_video: Path, final_audio: Path,
+                          clip_paths: list[Path], clip_frames: list[tuple[int, int]],
+                          n_total_frames: int, out_path: Path, *,
+                          target_wh: tuple[int, int],
+                          orig_dims: tuple[int, int] | None, use_gpu: bool,
+                          render_ready_srt: Path, style_meta_src: Path,
+                          fonts_dir: Path, logo_png: Path | None,
+                          logo_corner: str, logo_hold: float, logo_fade: float,
+                          logo_rest: float, logo_pop: bool) -> str | None:
+    """双开三段式装配：concat（原片基底+口型版容器替换）→ 贴字 → mux。
+
+    成功返回 None；失败返回原因文本（临时件清理、失败保留旧产物）。
+    口型版容器缺失的分量不传入（按未覆盖区处理，保留原画面）。
+    """
+    if len(clip_paths) != len(clip_frames):
+        return (f"容器与帧区间数量不一致（{len(clip_paths)} vs "
+                f"{len(clip_frames)}）")
+    for clip in clip_paths:
+        if not clip.is_file():
+            return f"口型版容器缺失: {clip}"
+    if not final_audio.is_file():
+        return f"最终音频缺失: {final_audio}"
+
+    try:
+        pieces = lsu.build_cover_pieces(n_total_frames, list(clip_frames))
+    except ValueError as exc:
+        return f"覆盖区帧域非法: {exc}"
+    base_scale_wh = (target_wh
+                     if orig_dims is None or target_wh != orig_dims else None)
+    concat_flt = lsu.build_concat_filter(
+        pieces, base_index=0, clip_input_base=1, out_label='[vcat]',
+        base_scale_wh=base_scale_wh)
+
+    if use_gpu:
+        vcodec_args = ['-c:v', 'h264_nvenc', '-preset', 'p5', '-cq', '19']
+    else:
+        vcodec_args = ['-c:v', 'libx264', '-preset', 'medium', '-crf', '18']
+
+    try:
+        with tempfile.TemporaryDirectory(prefix='unionasm_') as td:
+            tdir = Path(td)
+            concat_tmp = tdir / 'concat.mp4'
+            burned_tmp = tdir / 'burned.mp4'
+            # 1) concat：原片基底（按帧号 trim）+ 口型版容器 → 纯视频临时件
+            flt_file = tdir / 'concat.txt'
+            flt_file.write_text(concat_flt, encoding='utf-8')
+            args = ['-i', str(original_video)]
+            for clip in clip_paths:
+                args += ['-i', str(clip)]
+            args += ['-filter_complex_script', str(flt_file),
+                     '-map', '[vcat]', *vcodec_args,
+                     '-t', f"{n_total_frames / lsu.WORK_FPS:.3f}",
+                     str(concat_tmp)]
+            _run_ffmpeg(args)
+
+            # 2) 贴字：render_ready.srt + style_meta + 本地字体目录；缺任一项跳过
+            video_for_mux = concat_tmp
+            if not render_ready_srt.is_file():
+                print(f"  [警告] 渲染就绪 SRT 缺失，本语言不贴字: "
+                      f"{render_ready_srt.name}")
+            elif not style_meta_src.is_file():
+                print(f"  [警告] 字幕风格元数据缺失，本语言不贴字: "
+                      f"{style_meta_src.name}")
+            elif not fonts_dir.is_dir():
+                print(f"  [警告] 字幕字体目录缺失，本语言不贴字（请放置字体到 "
+                      f"{fonts_dir}）")
+            else:
+                from subtitle_render import burn_subtitles  # 惰性导入（PIL/wheel）
+                warnings = burn_subtitles(concat_tmp, render_ready_srt,
+                                          style_meta_src, fonts_dir, burned_tmp)
+                for w in warnings:
+                    print(f"  [贴字告警] {w}")
+                video_for_mux = burned_tmp
+
+            # 3) mux：final.mp3 整轨 + logo（与 Step 3 同款）
+            try:
+                mux_audio_into_video(
+                    video_for_mux, final_audio, out_path,
+                    logo_png=logo_png, logo_corner=logo_corner,
+                    logo_hold=logo_hold, logo_fade=logo_fade,
+                    logo_rest=logo_rest, logo_pop=logo_pop)
+            except Exception as exc:
+                return f"混音失败: {exc}"
+            return _validate_union_output(out_path, n_total_frames, target_wh)
+    except RuntimeError as exc:
+        return str(exc)
+    except Exception as exc:
+        return f"并集装配失败: {exc}"
+
+
+def _lipsync_process_language_union(
+        client, task_id: str, dest_dir: str, video_path: Path,
+        segments_dir: Path, plan: dict, ctx: dict, code: str,
+        lang_dir_name: str, out_video: Path, lipsync_out: Path,
+        final_audio: Path, *, target_wh: tuple[int, int],
+        logo_png: Path | None, logo_corner: str, logo_hold: float,
+        logo_fade: float, logo_rest: float, logo_pop: bool,
+        keep_server_files: bool, use_gpu: bool) -> tuple[int, int, int]:
+    """双开 4b/4c：逐容器逐语言生成口型版容器 + 三段式装配。
+
+    返回 (生成数, 幂等跳过数, 失败数)。整容器生成失败 → 装配基底回退已
+    擦除容器（宪法原则 18 无产物兜底）；擦除产物也无 → 原片基底（未覆盖
+    处理）并计入失败表。口型版容器幂等复用另需生成输入类别凭据
+    （segments/<lang>/lipsync/union-inputs.json）与本次一致。
+    """
+    lang_segments = segments_dir / lang_dir_name
+    plan_file = lsu.plan_path(segments_dir)
+    sub_plan_file = subu.plan_path(segments_dir)
+    style_meta_src = subu.style_meta_path(segments_dir)
+    render_ready_srt = lang_segments / _RENDER_READY_SRT_FILENAME
+    components = ctx['components']
+    containers = ctx['containers']
+    span_by_index = {s.get('index'): s for s in plan.get('spans') or []}
+    # 生成输入类别凭据（纯客户端 sidecar）：口型版容器复用须「上次生成所用
+    # 输入类别 == 本次类别」，防擦除失败轮生成的原容器口型版在后续擦除成功
+    # 轮被 mtime 闸误判复用（残留字幕留到 --lipsync-clear-cache）
+    inputs_sidecar = lang_segments / lsu.LIPSYNC_DIRNAME / _UNION_INPUTS_FILENAME
+    try:
+        recorded_inputs: dict[str, str] = json.loads(
+            inputs_sidecar.read_text(encoding='utf-8'))
+        if not isinstance(recorded_inputs, dict):
+            recorded_inputs = {}
+    except Exception:
+        recorded_inputs = {}
+    gen = skipped_n = failed_n = 0
+    covered: list[tuple[dict, Path]] = []
+
+    for comp in components:
+        idx = comp['index']
+        clip = subu.container_clip_path(
+            segments_dir, lang_dir_name, out_video.stem, idx)
+        # 本容器涉及句的 TTS 分句（容器内全部驱动窗 stems 并集）
+        tts_files: list[Path] = []
+        for span_idx in comp['span_indices']:
+            span = span_by_index.get(span_idx) or {}
+            tts_files.extend(lang_segments / f"{stem}.mp3"
+                             for stem in span.get('stems') or [])
+
+        # 本次生成输入类别：擦除成功容器 → "erased"，否则原容器 → "original"
+        input_category = 'erased' if idx in ctx['erased'] else 'original'
+
+        # 幂等：产物新于计划/字幕计划/容器/全部 TTS 分句，帧数与分辨率相符，
+        # 且生成输入类别与上次一致（类别凭据）
+        if clip.exists():
+            try:
+                info = lsu.probe_video_stream(clip)
+                frames = info['nb_frames'] or lsu.count_video_frames(clip)
+                refs = [f for f in (plan_file, sub_plan_file,
+                                    containers[idx], *tts_files)
+                        if f.exists()]
+                fresh = (frames == comp['n_frames'] and
+                         (info['width'], info['height']) == target_wh and
+                         recorded_inputs.get(str(idx)) == input_category and
+                         (not refs or clip.stat().st_mtime > max(
+                             f.stat().st_mtime for f in refs)))
+            except Exception:
+                fresh = False
+            if fresh:
+                skipped_n += 1
+                covered.append((comp, clip))
+                continue
+            recorded_cat = recorded_inputs.get(str(idx))
+            if recorded_cat is None:
+                print(f"  [提示] 口型版容器缺生成输入类别记录，重新生成: "
+                      f"{clip.name}")
+            elif recorded_cat != input_category:
+                print(f"  [提示] 口型版容器输入类别已变（{recorded_cat}→"
+                      f"{input_category}），重新生成: {clip.name}")
+            else:
+                print(f"  [提示] 口型版容器帧数/分辨率不符或已过期，重新生成: "
+                      f"{clip.name}")
+
+        # generate 输入：erased 容器（擦除成功）→ 已上传原容器 →
+        # 纯口型容器按需上传（懒上传失败重试一次，镜像 span 路径重试环）
+        input_rel = ctx['gen_input'].get(idx)
+        if input_rel is None:
+            container = containers[idx]
+            input_rel = f"{ctx['remote_sub_dir']}/{container.name}"
+            upload_ok = False
+            for attempt in (1, 2):
+                try:
+                    client.upload(container, task_id=task_id,
+                                  dest_path=input_rel)
+                    upload_ok = True
+                    break
+                except Exception as e:
+                    if attempt == 2:
+                        print(f"[警告] 纯口型容器上传失败 {container.name}"
+                              f"（{e}）")
+                    else:
+                        print(f"  [提示] 纯口型容器 {container.name} 第 1 次"
+                              f"上传失败（{e}），重试一次")
+            if not upload_ok:
+                failed_n += 1
+                continue
+            ctx['gen_input'][idx] = input_rel
+            ctx['uploaded_extra'][idx] = input_rel
+
+        remote_plan = _lipsync_remote_rel(dest_dir, lsu.LIPSYNC_DIRNAME,
+                                          lsu.PLAN_FILENAME)
+        out_rel = (f"{dest_dir}/segments/{lang_dir_name}/"
+                   f"{lsu.LIPSYNC_DIRNAME}/{clip.name}")
+        remote_report = out_rel + '.report.md'
+        ok = False
+        for attempt in (1, 2):
+            try:
+                if attempt == 2:
+                    print(f"  [重试] 容器 {containers[idx].name} 第 2 次尝试...")
+                print(f"  远程生成口型版容器 {containers[idx].name}"
+                      f"（{lang_dir_name}，GPU 串行）...")
+                # clip_start_frame 传 0-based 分量起点（与 plan span.f0 同基）
+                _run_remote_script(
+                    client, "lipsync_stage.py",
+                    ["generate_container", input_rel, remote_plan,
+                     str(comp['f0']), lang_dir_name, out_rel],
+                    task_id, f"口型版容器 {containers[idx].name} ")
+                _atomic_download(client, task_id, out_rel, local_path=clip)
+                frames = lsu.count_video_frames(clip)
+                if frames != comp['n_frames']:
+                    try:
+                        clip.unlink()
+                    except OSError:
+                        pass
+                    raise RuntimeError(
+                        f"口型版容器帧数 {frames} != 容器声明 "
+                        f"{comp['n_frames']}")
+                report_ok = _lipsync_try_download(
+                    client, task_id, remote_report,
+                    lsu.span_report_path(clip))
+                # 服务端瘦身：删口型版容器远端件（报告已下载才删报告）
+                remote_files = [out_rel]
+                if report_ok:
+                    remote_files.append(remote_report)
+                try:
+                    client.delete_files(task_id, remote_files)
+                except Exception as e:
+                    print(f"  [警告] 服务端口型版容器清理失败: {e}")
+                print(f"  口型版容器已保存: {clip.name}（{frames} 帧）")
+                gen += 1
+                covered.append((comp, clip))
+                # 生成成功才回写输入类别（失败不动旧记录，与滞留旧 clip 一致）
+                recorded_inputs[str(idx)] = input_category
+                try:
+                    inputs_sidecar.write_text(
+                        json.dumps(recorded_inputs, ensure_ascii=False,
+                                   indent=2), encoding='utf-8')
+                except Exception as e:
+                    print(f"  [警告] 生成输入类别记录落盘失败（不影响主流程）: "
+                          f"{e}")
+                ok = True
+                break
+            except KeyboardInterrupt:
+                raise
+            except Exception as e:
+                if attempt == 2:
+                    print(f"[警告] 口型版容器生成失败 {containers[idx].name}"
+                          f"（{e}）——装配基底回退")
+                else:
+                    print(f"  [提示] 容器 {containers[idx].name} 第 1 次尝试"
+                          f"失败（{e}），重试一次")
+        if ok:
+            continue
+
+        failed_n += 1
+        # 无产物兜底：已擦除容器作装配基底；无则原片基底（未覆盖处理）
+        erased_rel = ctx['erased'].get(idx)
+        if erased_rel:
+            fallback = (segments_dir / subu.SUBTITLE_DIRNAME / 'erased' /
+                        Path(erased_rel).name)
+            try:
+                _atomic_download(client, task_id, erased_rel,
+                                 local_path=fallback)
+                frames = lsu.count_video_frames(fallback)
+                if frames != comp['n_frames']:
+                    raise RuntimeError(
+                        f"帧数 {frames} != {comp['n_frames']}")
+                covered.append((comp, fallback))
+                print(f"  [降级] 容器 {containers[idx].name} 生成失败，"
+                      f"装配基底回退已擦除容器 {fallback.name}")
+            except Exception as e:
+                print(f"  [警告] 兜底下载擦除容器失败（{e}）"
+                      f"——该容器保留原画面")
+                try:
+                    fallback.unlink()
+                except OSError:
+                    pass
+
+    if not covered:
+        if failed_n:
+            print("[警告] 全部分量均无可用口型容器，跳过装配（保留旧产物/原画面）")
+        return gen, skipped_n, failed_n
+
+    # 装配幂等：产物新于计划/字幕计划/风格元数据/渲染就绪 SRT/原片/
+    # final.mp3/logo 与全部装配片段，且分辨率 == 交付分辨率即跳过
+    covered_clips = [c for _, c in covered]
+    covered_frames = [(comp['f0'], comp['f1']) for comp, _ in covered]
+    if lipsync_out.exists():
+        refs = [plan_file, sub_plan_file, style_meta_src, render_ready_srt,
+                video_path, final_audio, logo_png] + covered_clips
+        refs = [f for f in refs if f is not None and f.exists()]
+        if refs and lipsync_out.stat().st_mtime > max(
+                f.stat().st_mtime for f in refs):
+            try:
+                out_info = lsu.probe_video_stream(lipsync_out)
+                dims_ok = (out_info['width'], out_info['height']) == target_wh
+            except Exception:
+                dims_ok = False
+            if dims_ok:
+                print(f"  并集装配产物已新于全部输入且分辨率一致，跳过: "
+                      f"{lipsync_out.name}")
+                return gen, skipped_n, failed_n
+            print(f"  [提示] 并集装配产物分辨率与交付分辨率不符，重新装配: "
+                  f"{lipsync_out.name}")
+
+    for attempt in (1, 2):
+        print(f"  装配并集口型成片: {lipsync_out.name}"
+              f"（{len(covered_clips)}/{len(components)} 容器覆盖，三段式）...")
+        reason = _assemble_union_video(
+            video_path, final_audio, covered_clips, covered_frames,
+            ctx['n_total'], lipsync_out,
+            target_wh=target_wh, orig_dims=ctx['orig_dims'], use_gpu=use_gpu,
+            render_ready_srt=render_ready_srt, style_meta_src=style_meta_src,
+            fonts_dir=FONTS_DIR, logo_png=logo_png, logo_corner=logo_corner,
+            logo_hold=logo_hold, logo_fade=logo_fade, logo_rest=logo_rest,
+            logo_pop=logo_pop)
+        if reason is None:
+            print(f"  并集口型成片已保存: {lipsync_out}")
+            return gen, skipped_n, failed_n
+        print(f"  [装配失败·第 {attempt} 次] {reason}")
+    print(f"[警告] 并集装配两次失败，保留旧产物: {lipsync_out.name}")
+    return gen, skipped_n, failed_n + 1
+
+
 def _run_lipsync_stage(
     video_data: dict[Path, dict],
     skipped_videos: list[Path],
@@ -526,6 +1291,7 @@ def _run_lipsync_stage(
     keep_server_files: bool = False,
     lipsync_clear_cache: bool = False,
     lipsync_reanalyze: bool = False,
+    replace_sub: bool = False,
     logo_png: Path | None = None,
     logo_corner: str = "auto",
     logo_hold: float = 60.0,
@@ -538,9 +1304,12 @@ def _run_lipsync_stage(
 
     4a 分析（语言无关，一次/任务）→ 4b 逐 span 逐语言生成（GPU 串行）→
     4c 客户端装配。lipsync_reanalyze=True 时 4a 跳过计划复用判定强制重分析。
-    失败一律「警告并继续」（翻译成片照常交付），
-    结束时打印成功/跳过/失败汇总；Ctrl+C 例外：通知服务端取消后原样上抛
-    （由外层统一走 130 退出链路）。
+    replace_sub=True 且字幕计划有效非空时走双开并集路径（字幕段∪口型窗
+    容器进出：切容器→容器级擦除→逐容器逐语言生成→三段式装配）；字幕计划
+    缺失/陈旧/零检出/帧域闸异常时告警退化为现行 span 精确路径（纯口型路径
+    零改动）。失败一律「警告并继续」（翻译成片照常交付），结束时打印成功/
+    跳过/失败汇总；Ctrl+C 例外：通知服务端取消后原样上抛（由外层统一走 130
+    退出链路）。
     """
     from audio_translate import _compute_dest_dir, _load_task_id
     from remote_client import RemoteScriptClient
@@ -622,6 +1391,26 @@ def _run_lipsync_stage(
                       f"片段未能删除（如被占用），其中 HD 切片缺失的 span "
                       f"将按需重切重生成: "
                       + "、".join(f.name for f in undeleted[:10]))
+            # 双开并集缓存同属「口型产物」：上传容器与口型版容器一并作废
+            if replace_sub:
+                union_files = list(
+                    subu.subtitle_dir(segments_dir).glob('*_u[0-9]*_hd.*'))
+                for code in target_codes:
+                    lang_name = get_language_dir_name(code)
+                    union_files += list(
+                        (segments_dir / lang_name / lsu.LIPSYNC_DIRNAME)
+                        .glob('*_u[0-9]*.mp4'))
+                removed = 0
+                for f in union_files:
+                    try:
+                        f.unlink()
+                        removed += 1
+                    except OSError as e:
+                        print(f"[警告] [lipsync-clear-cache] 无法删除 "
+                              f"{f.name}: {e}")
+                if removed:
+                    print(f"[lipsync-clear-cache] 已删除 {removed} 个"
+                          f"并集容器/口型版容器")
             for code in target_codes:
                 out_video = build_translated_output_path(video_path, video_path,
                                                          code)
@@ -632,6 +1421,19 @@ def _run_lipsync_stage(
                         print(f"[lipsync-clear-cache] 已删除装配产物: {product.name}")
                     except OSError as e:
                         print(f"[警告] 无法删除 {product.name}: {e}")
+
+        # ── 双开并集（--replace-sub 同开）────────────────────
+        # 字幕计划有效且非空才启用；否则 _union_prepare 返回 None，逐语言
+        # 循环走现行 span 精确路径（纯口型退化，行为零变化）
+        union_ctx = None
+        if replace_sub:
+            if _union_products_ready(video_path, segments_dir, plan,
+                                     target_codes, target_wh, logo_png):
+                print(f"  并集口型成片已全部就绪，跳过（{label}）")
+                continue
+            union_ctx = _union_prepare(
+                client, task_id, dest_dir, video_path, segments_dir, plan,
+                spans, target_wh, orig_dims)
 
         # ── 4b/4c 逐语言（分析一次，逐语言生成与装配）───────
         for code in target_codes:
@@ -649,14 +1451,24 @@ def _run_lipsync_stage(
             lipsync_out = build_lipsync_output_path(out_video)
 
             try:
-                gen, skip_n, fail_n = _lipsync_process_language(
-                    client, task_id, dest_dir, video_path, segments_dir, plan,
-                    spans, code, lang_dir_name, out_video, lipsync_out,
-                    final_audio, target_wh=target_wh,
-                    logo_png=logo_png, logo_corner=logo_corner,
-                    logo_hold=logo_hold, logo_fade=logo_fade,
-                    logo_rest=logo_rest, logo_pop=logo_pop,
-                    keep_server_files=keep_server_files, use_gpu=use_gpu)
+                if union_ctx is not None:
+                    gen, skip_n, fail_n = _lipsync_process_language_union(
+                        client, task_id, dest_dir, video_path, segments_dir,
+                        plan, union_ctx, code, lang_dir_name, out_video,
+                        lipsync_out, final_audio, target_wh=target_wh,
+                        logo_png=logo_png, logo_corner=logo_corner,
+                        logo_hold=logo_hold, logo_fade=logo_fade,
+                        logo_rest=logo_rest, logo_pop=logo_pop,
+                        keep_server_files=keep_server_files, use_gpu=use_gpu)
+                else:
+                    gen, skip_n, fail_n = _lipsync_process_language(
+                        client, task_id, dest_dir, video_path, segments_dir,
+                        plan, spans, code, lang_dir_name, out_video,
+                        lipsync_out, final_audio, target_wh=target_wh,
+                        logo_png=logo_png, logo_corner=logo_corner,
+                        logo_hold=logo_hold, logo_fade=logo_fade,
+                        logo_rest=logo_rest, logo_pop=logo_pop,
+                        keep_server_files=keep_server_files, use_gpu=use_gpu)
             except KeyboardInterrupt:
                 raise
             except Exception as e:
@@ -666,11 +1478,16 @@ def _run_lipsync_stage(
 
             entry = f"{label} ({code}): 生成 {gen} / 幂等跳过 {skip_n} / 失败 {fail_n}"
             if fail_n:
+                unit = "容器" if union_ctx is not None else "span"
                 failures.append((f"{label} ({code})",
-                                 f"{fail_n} 个 span/装配失败（失败 span 保留原画面）"))
+                                 f"{fail_n} 个 {unit}/装配失败（失败 {unit} 保留原画面）"))
             else:
                 succeeded.append(entry)
             print(f"  [{entry}]")
+
+        # 并集远端临时件清理（上传容器/擦除容器/容器清单；调试模式保留）
+        if union_ctx is not None and not keep_server_files:
+            _union_cleanup_server(client, task_id, union_ctx)
 
     print(f"--- 口型对齐汇总: 成功 {len(succeeded)} / 跳过 {skipped} / "
           f"失败 {len(failures)} ---")
@@ -1424,6 +2241,7 @@ def process_video_pipeline(
             keep_server_files=keep_server_files,
             lipsync_clear_cache=lipsync_clear_cache,
             lipsync_reanalyze=lipsync_reanalyze,
+            replace_sub=replace_sub,
             logo_png=logo_png,
             logo_corner=burn_logo_corner,
             logo_hold=burn_logo_hold,
