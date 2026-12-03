@@ -458,16 +458,25 @@ def _lipsync_process_language(client, task_id: str, dest_dir: str,
 
         for attempt in (1, 2):  # 失败重试一次
             try:
+                # 切片缓存判据：缺失 / 旧于原片 / 分辨率不符 / 帧数 != plan
+                # 声明，任一不满足即 stale 重切。帧账契约要求 HD 切片帧数 ==
+                # span 声明的 n_frames（与口型片段缓存判据一致），防不合规旧
+                # 切片被复用、绕过 cut_hd_slice 的补帧复核。
                 slice_stale = not hd_slice.exists() or \
                     hd_slice.stat().st_mtime < video_path.stat().st_mtime
                 if not slice_stale:
                     try:
                         hd_info = lsu.probe_video_stream(hd_slice)
-                        slice_stale = \
-                            (hd_info['width'],
-                             hd_info['height']) != target_wh
+                        dims_ok = \
+                            (hd_info['width'], hd_info['height']) == target_wh
+                        if hd_info['nb_frames'] > 0:
+                            frames = hd_info['nb_frames']
+                        else:
+                            frames = lsu.count_video_frames(hd_slice)
+                        slice_stale = not (dims_ok and
+                                           frames == span["n_frames"])
                     except Exception:
-                        slice_stale = True  # 探测失败视同不符重切
+                        slice_stale = True  # 探测失败/帧数读不出视同不符重切
                 if slice_stale:
                     print(f"  切 HD 片段 {hd_slice.name}"
                           f"（{span['n_frames']} 帧钉死）...")
@@ -2727,12 +2736,15 @@ def process_video_pipeline(
         if extra_translation_guideline:
             audio_argv.extend(["--extra-translation-guideline", extra_translation_guideline])
 
-        if upload_compressed_video:
+        if upload_compressed_video and not edit_rerun:
             # -v：服务端开视觉 diarization；仅 --lipsync（未带 -v）：不开视觉
             # diarization，压缩视频只作音源 + 口型分析源
             if enable_visual_diarization:
                 audio_argv.append("--enable-visual-diarization")
             # 构建上传文件名映射：压缩视频用原文件名上传，保持服务端 stem 一致
+            # -e 跳过上传，upload_as_map 无意义且会把 -e 校验名错映射成视频原
+            # 名（视频原名对服务端不可见，-e 校验必挂——basic 入口 + 音频形态
+            # 任务死锁根因，2026-12-04）
             upload_as_map = {}
             for video_path, data in video_data.items():
                 upload_path = data["upload"]
