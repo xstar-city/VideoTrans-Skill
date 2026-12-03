@@ -565,13 +565,16 @@ def build_assembly_logo_chain(logo_h: int, corner: str, main_w: int, main_h: int
 
 
 def build_cover_pieces(n_total_frames: int,
-                       covered: list[tuple[int, int]]) -> list[dict]:
+                       covered: list[tuple[int, int]],
+                       fps: float = WORK_FPS) -> list[dict]:
     """按帧号切装配片：未覆盖区（原片基底）与覆盖区（口型片段）交替。
 
     covered = [(f0, f1) 含端]，需互不相交且在 [0, n_total_frames-1] 内
     （plan span 帧域天然满足）；返回按帧序排列的片列表：
       [{"kind": "base", "f0", "f1"} | {"kind": "clip", "f0", "f1"}]
     clip 片与 covered 顺序一一对应（调用方据此映射 ffmpeg 输入序号）。
+    fps：帧域帧率口径标注（本函数只做帧号算术，换算与帧域无关），供装配链
+    与 build_concat_filter 统一传参（口型链 25fps；字幕单开源帧率网格）。
     """
     pieces: list[dict] = []
     cursor = 0
@@ -589,17 +592,29 @@ def build_cover_pieces(n_total_frames: int,
     return pieces
 
 
+def _fmt_fps(fps: float) -> str:
+    """帧率进 ffmpeg 表达式：整数原样，非整数保留足量精度。
+
+    非整数帧率（如 30000/1001 = 29.97002997）用 `fps=29.97` 会把 CFR 网格
+    微调到 29.97，长时间视频累积漂移（小时级数帧）；保留 8 位小数吸收记法差。
+    """
+    if fps == int(fps):
+        return str(int(fps))
+    return f"{fps:.8f}".rstrip('0').rstrip('.')
+
+
 def build_concat_filter(pieces: list[dict], base_index: int = 0,
                         clip_input_base: int = 1,
                         out_label: str = '[vcat]',
-                        base_scale_wh: tuple[int, int] | None = None) -> str:
+                        base_scale_wh: tuple[int, int] | None = None,
+                        fps: float = WORK_FPS) -> str:
     """构造装配 filter_complex（不含 logo）。
 
-    基底片：[0:v]fps=25,trim=start_frame/end_frame（帧号 = 25fps 全局帧域，
-    与 plan f0/f1 同网格），clip 片：输入序号 = clip_input_base + clip 序。
-    base_scale_wh 非 None 时基底片以 lanczos 缩放到交付分辨率；clip 片不
-    缩放（生成闸已保证片段同分辨率）。全部片 setpts 重锚 + format=yuv420p
-    后 concat。
+    基底片：[0:v]fps={fps},trim=start_frame/end_frame（帧号 = base 视频自身
+    帧域：口型链为 25fps 全局网格；字幕单开为源帧率网格），clip 片：输入
+    序号 = clip_input_base + clip 序。base_scale_wh 非 None 时基底片以
+    lanczos 缩放到交付分辨率；clip 片不缩放（生成闸已保证片段同分辨率）。
+    全部片 setpts 重锚 + format=yuv420p 后 concat。
     """
     labels: list[str] = []
     parts: list[str] = []
@@ -613,7 +628,7 @@ def build_concat_filter(pieces: list[dict], base_index: int = 0,
                 if base_scale_wh is not None else ""
             )
             parts.append(
-                f"[{base_index}:v]fps={WORK_FPS},"
+                f"[{base_index}:v]fps={_fmt_fps(fps)},"
                 f"trim=start_frame={piece['f0']}:end_frame={piece['f1'] + 1},"
                 f"setpts=PTS-STARTPTS,{scale_seg}format=yuv420p{label}"
             )

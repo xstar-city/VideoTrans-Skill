@@ -8,6 +8,7 @@
 - 字幕段（1-based 含端）∪ 口型窗（0-based 含端）→ 统一 0-based 帧域的并集
   连通分量（gap ≤ τ_merge 合并；span 自身连续 ⇒ 恒落单分量）
 - 并集容器高清无声切片（复用 lipsync_units.cut_hd_slice：25fps CFR + 帧数钉死）
+- 字幕单开段切片（源网格直切：不转帧率、不缩放、帧数钉死）与新任务清理
 
 命名规则（客户端独立发布红线：常量在本地定义，不 import 服务端 Common；
 与 服务端 subtitle_stage.py 命名族逐字一致）：
@@ -18,9 +19,12 @@
     segments/subtitle/subtitle-style-meta.json          贴字风格元数据
     segments/subtitle/union-manifest.json               并集容器清单（纯客户端产物）
     segments/subtitle/{video}_u{NN}_hd.mp4              上传容器（25fps 交付分辨率）
+    segments/subtitle/{segment_id}.mp4                  单开段切片（源帧率原分辨率，1:1 契约）
+    segments/subtitle/erased/{segment_id}_erased.mp4    段级擦除产物（服务端 erase_batch 产）
     segments/<语言>/lipsync/{translated}_u{NN}.mp4      口型版容器（下载物）
 
 NN = 并集分量序号两位零填充（序号 ≥100 自然进三位，对齐 lsu.span_tag 族）。
+单开段切片的文件名 stem = plan segment_id（服务端 1:1 段契约权威名）。
 
 帧域约定：字幕计划段 start_frame/end_frame 为 1-based 含端；口型 plan span
 f0/f1 为 0-based 含端；本模块统一换算为 0-based 含端后做并集。
@@ -34,6 +38,7 @@ TTS 变更不触发（指纹不含译制产物）。
 from __future__ import annotations
 
 import json
+import os
 from datetime import datetime
 from pathlib import Path
 
@@ -57,6 +62,14 @@ SUBTITLE_ANALYZER_VERSION = 1
 
 # τ_merge：并集区间合并的字幕间隙阈值（秒），与字幕分段阈值同值（拍板 D-7）
 UNION_MERGE_GAP_S = 1.0
+
+# 擦除产物子目录名（与服务端 erase_batch 的 output_dir 命名对齐）：
+# segments/subtitle/erased/{segment_id}_erased.mp4
+SUBTITLE_ERASED_DIRNAME = 'erased'
+
+# 段切片补帧缺口上限：源网格直切的相位缺口正常为 0–1 帧，>2 视为源异常
+# （显式失败，不补大片克隆帧）。本模块独立定义，不复用口型链常量。
+SEGMENT_PATCH_GAP_LIMIT = 2
 
 
 # ============================================================
@@ -91,6 +104,28 @@ def plan_meta_path(segments_dir: Path) -> Path:
 def union_manifest_path(segments_dir: Path) -> Path:
     """并集容器清单：segments/subtitle/union-manifest.json。"""
     return subtitle_dir(segments_dir) / UNION_MANIFEST_FILENAME
+
+
+def erased_dir(segments_dir: Path) -> Path:
+    """擦除产物目录：segments/subtitle/erased/。"""
+    return subtitle_dir(segments_dir) / SUBTITLE_ERASED_DIRNAME
+
+
+def segment_clip_path(segments_dir: Path, segment_id: str) -> Path:
+    """单开段切片路径：segments/subtitle/{segment_id}.mp4。
+
+    文件名 stem 必须 = plan segment_id（服务端 erase_batch 1:1 段契约：
+    片段目录文件名 = <segment_id>.<视频后缀>）。
+    """
+    return subtitle_dir(segments_dir) / f"{segment_id}.mp4"
+
+
+def erased_segment_path(segments_dir: Path, filename: str) -> Path:
+    """擦除段产物路径：segments/subtitle/erased/{filename}。
+
+    filename 传服务端对账 json 的 output（`{segment_id}_erased.mp4`）。
+    """
+    return erased_dir(segments_dir) / filename
 
 
 def container_hd_path(segments_dir: Path, video_stem: str,
@@ -210,6 +245,14 @@ def _segment_interval(seg: dict) -> tuple[int, int]:
             f"字幕段帧域颠倒：{seg.get('segment_id')!r} "
             f"[{start},{end}]")
     return start - 1, end - 1
+
+
+def segment_frame_range(seg: dict) -> tuple[int, int]:
+    """字幕段 → 0-based 含端帧区间（1-based 含端 [start,end] → [start-1,end-1]）。
+
+    公开包装：Step 3.5 装配/对账侧按段帧域裁剪基底与校验擦除产物帧数。
+    """
+    return _segment_interval(seg)
 
 
 def _span_interval(span: dict) -> tuple[int, int]:
@@ -342,16 +385,127 @@ def cut_union_containers(video_path: Path, components: list[dict],
     return containers
 
 
+# ============================================================
+# 字幕单开段切片（源网格直切：不转帧率、不缩放、帧数钉死）
+# ============================================================
+
+def _ensure_segment_frames(path: Path, n_frames: int, fps: float) -> None:
+    """段切片帧数复核：不足补头部克隆（缺口 >上限显式失败）/ 超出截断。
+
+    终态断言帧数 == 声明。逻辑风格对齐 lsu.cut_hd_slice 的帧账复核，但
+    本处是源网格（无 fps 转换），补帧只用 tpad，不做帧率滤镜。
+    """
+    actual = lsu.count_video_frames(path)
+    if actual == n_frames:
+        return
+    encode_args = ['-an', '-c:v', 'libx264', '-preset', 'fast', '-crf', '18',
+                   '-pix_fmt', 'yuv420p']
+    args = ['-i', str(path)]
+    if actual < n_frames:
+        gap = n_frames - actual
+        if gap > SEGMENT_PATCH_GAP_LIMIT:
+            raise RuntimeError(
+                f"段切片补帧缺口异常: {path}（缺口 {gap} 帧，上限 "
+                f"{SEGMENT_PATCH_GAP_LIMIT}，疑似源异常）")
+        args += ['-vf',
+                 f"tpad=start_mode=clone:start_duration={gap / fps:.6f}"]
+    # 不足时 tpad 后按帧数截断；超出时直接按帧数截断
+    args += ['-frames:v', str(n_frames), *encode_args]
+    patched = path.with_name(f"{path.stem}.patched{path.suffix}")
+    try:
+        lsu._run_ffmpeg([*args, str(patched)])
+    except Exception:
+        # 二遍补帧失败：清掉可能残留的临时件再抛原异常（不留半成品）
+        patched.unlink(missing_ok=True)
+        raise
+    os.replace(patched, path)
+    actual = lsu.count_video_frames(path)
+    if actual != n_frames:
+        raise RuntimeError(
+            f"段切片帧数与声明不符: {path}（实际 {actual}，声明 {n_frames}）")
+
+
+def cut_segment_clips(video_path: Path, subtitle_plan: dict, segments_dir: Path,
+                      video_stem: str, *, fps: float | None = None) -> list[Path]:
+    """逐字幕段切源网格直切片段，返回片段路径列表（与 plan.segments 同序）。
+
+    与 lsu.cut_hd_slice 的区别：cut_hd_slice 的 `fps=25` 滤镜是口型交付的
+    帧率转换硬语义；本函数是**源网格直切**——不转帧率（无 fps 滤镜）、
+    不缩放（原分辨率），只用 `-ss` + `-frames:v` 钉死段帧数，保证片段与
+    基底视频同帧域。fps 取调用方对基底的 probe 实测值（缺省时自行探测）。
+
+    帧数复核 + 补帧兜底见 _ensure_segment_frames。片段文件名 = plan
+    segment_id（服务端 erase_batch 1:1 段契约的权威名）。video_stem 仅作
+    日志口径（产物命名以 segment_id 为权威）。
+    """
+    base = Path(video_path)
+    if fps is None:
+        fps = lsu.probe_video_stream(base)['fps']
+    fps = float(fps)
+    if fps <= 0:
+        raise ValueError(f"源视频帧率非法: {fps!r}（{video_stem}）")
+    clips: list[Path] = []
+    for seg in subtitle_plan.get('segments') or []:
+        sid = seg.get('segment_id')
+        if not isinstance(sid, str) or not sid or \
+                any(ch in sid for ch in '\\/'):
+            raise ValueError(
+                f"字幕段 segment_id 不能作为片段文件名: {sid!r}（{video_stem}）")
+        f0, f1 = _segment_interval(seg)
+        n_frames = f1 - f0 + 1
+        dst = segment_clip_path(segments_dir, sid)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        lsu._run_ffmpeg([
+            '-ss', f"{f0 / fps:.6f}",
+            '-i', str(base),
+            '-frames:v', str(n_frames),
+            '-an', '-c:v', 'libx264', '-preset', 'fast', '-crf', '18',
+            '-pix_fmt', 'yuv420p',
+            str(dst),
+        ])
+        _ensure_segment_frames(dst, n_frames, fps)
+        clips.append(dst)
+    return clips
+
+
+# ============================================================
+# 新任务清理（-n 新任务连 _sub 成片一并删除）
+# ============================================================
+
+def delete_subtitle_products(video_path: Path, target_codes: list[str],
+                             build_translated_output_path,
+                             build_subtitle_output_path) -> list[Path]:
+    """删除字幕替换装配成片族（`_sub` 与旧报告）；不动 `_lipsync` 成片。
+
+    `_lipsync` 成片族由 lsu.delete_lipsync_products 照旧清理（-n 新任务调用点
+    并列调用）；segments/subtitle/ 随 segments 目录整体删除覆盖。
+    返回实际删除的文件列表。
+    """
+    deleted: list[Path] = []
+    for code in target_codes:
+        out_video = build_translated_output_path(video_path, video_path, code)
+        product = build_subtitle_output_path(out_video)
+        for f in (product,
+                  product.with_name(product.stem + '.report.md')):
+            if f.is_file():
+                f.unlink()
+                deleted.append(f)
+    return deleted
+
+
 __all__ = [
     'SUBTITLE_DIRNAME', 'SUBTITLE_PLAN_FILENAME',
     'SUBTITLE_SOURCE_SRT_FILENAME', 'SUBTITLE_STYLE_META_FILENAME',
     'SUBTITLE_PLAN_META_FILENAME', 'UNION_MANIFEST_FILENAME',
+    'SUBTITLE_ERASED_DIRNAME', 'SEGMENT_PATCH_GAP_LIMIT',
     'SUBTITLE_ANALYZER_VERSION', 'UNION_MERGE_GAP_S',
     'subtitle_dir', 'plan_path', 'source_srt_path', 'style_meta_path',
     'plan_meta_path', 'union_manifest_path',
+    'erased_dir', 'segment_clip_path', 'erased_segment_path',
     'container_hd_path', 'container_clip_path',
     'load_subtitle_plan', 'load_plan_meta', 'write_plan_meta',
     'plan_staleness_reason',
     'compute_union_components', 'build_union_manifest',
-    'cut_union_containers',
+    'cut_union_containers', 'cut_segment_clips', 'segment_frame_range',
+    'delete_subtitle_products',
 ]

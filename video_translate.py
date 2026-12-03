@@ -15,6 +15,9 @@
       ├── Step 3: mux_audio_into_video()         # 本地 ffmpeg（视频画面不做任何伸缩）
       │           # 默认打品牌水印：避让选角 + 60s 循环 + 弹出动画；--no-burn-logo 关闭、
       │           # --burn-logo-corner 指定/避让选角、--burn-logo-static 旧行为整片常亮、--burn-logo-image 自定义图
+      ├── Step 3.5: 字幕替换（--replace-sub 单开；双开由 Step 4 承载）——
+      │           源网格直切字幕段 → 远程擦除原字幕 → 逐语言三段式装配
+      │           （concat 基底+擦除段替换 → 贴字 → 混音）→ `_sub` 成片
       └── Step 4: lipsync（可选）—— 压缩视频远程分析（归属计划）→
                   逐 span HD 片段远程生成口型片段 → 本地装配 _lipsync 成片
                   （--replace-sub 同开且字幕计划有效时走并集容器：切容器→
@@ -118,6 +121,16 @@ def build_lipsync_output_path(out_video: Path) -> Path:
     （Common.config.PIPELINE_DERIVED_STEM_MARKERS 覆盖）。
     """
     return out_video.with_name(out_video.stem + "_lipsync.mp4")
+
+
+def build_subtitle_output_path(out_video: Path) -> Path:
+    """构建字幕替换成片路径：在翻译成片 stem 后追加 `_sub`，恒为 `.mp4`。
+
+    产物与翻译成片并存（`{stem}_translated_{lang}_sub.mp4`），装配由本地
+    ffmpeg 按 `.mp4` 写出；stem 已含 `_translated_`，批量扫描无需新增
+    排除标记（PIPELINE_DERIVED_STEM_MARKERS 覆盖）。
+    """
+    return out_video.with_name(out_video.stem + "_sub.mp4")
 
 
 def _wait_remote_task(client, task_id: str) -> dict:
@@ -795,6 +808,13 @@ def _union_prepare(client, task_id: str, dest_dir: str, video_path: Path,
         client.upload(sub_plan_file, task_id=task_id, dest_path=remote_plan)
     except Exception as e:
         print(f"[警告] 字幕计划补传失败（{e}），退化为纯口型路径")
+        # 退化轮不做擦除：作废本地旧对账（上一轮全 done），防旧凭据 +
+        # 降级轮新成片锁死就绪闸（凭据自卫生，镜像容器上传退化分支）
+        try:
+            (segments_dir / subu.SUBTITLE_DIRNAME /
+             _SUBTITLE_ERASE_RESULT_FILENAME).unlink(missing_ok=True)
+        except OSError:
+            pass
         return None
 
     # 含字幕段的容器才提交擦除（无字幕段的容器由调用方不提交，服务契约
@@ -827,6 +847,14 @@ def _union_prepare(client, task_id: str, dest_dir: str, video_path: Path,
             except Exception as e:
                 if attempt == 2:
                     print(f"[警告] 并集容器上传失败（{e}），退化为纯口型路径")
+                    # 退化轮不做擦除：作废本地旧对账（上一轮全 done），防
+                    # 旧凭据 + 降级轮新成片锁死就绪闸（凭据自卫生）
+                    try:
+                        (segments_dir / subu.SUBTITLE_DIRNAME /
+                         _SUBTITLE_ERASE_RESULT_FILENAME).unlink(
+                             missing_ok=True)
+                    except OSError:
+                        pass
                     return None
                 print(f"  [提示] 并集容器上传第 1 次失败（{e}），重试一次")
 
@@ -959,8 +987,9 @@ def _assemble_union_video(original_video: Path, final_audio: Path,
                           logo_rest: float, logo_pop: bool) -> str | None:
     """双开三段式装配：concat（原片基底+口型版容器替换）→ 贴字 → mux。
 
-    成功返回 None；失败返回原因文本（临时件清理、失败保留旧产物）。
-    口型版容器缺失的分量不传入（按未覆盖区处理，保留原画面）。
+    成功返回 None；失败返回原因文本（产物同目录临时件装配→验收→原子替换，
+    失败清理残件并保留旧产物）。口型版容器缺失的分量不传入（按未覆盖区
+    处理，保留原画面）。
     """
     if len(clip_paths) != len(clip_frames):
         return (f"容器与帧区间数量不一致（{len(clip_paths)} vs "
@@ -986,6 +1015,8 @@ def _assemble_union_video(original_video: Path, final_audio: Path,
     else:
         vcodec_args = ['-c:v', 'libx264', '-preset', 'medium', '-crf', '18']
 
+    # 落盘临时件与正式产物同目录（跨盘 os.replace 会失败，不用 tempfile 目录）
+    tmp_path = out_path.with_name(out_path.stem + '.tmp' + out_path.suffix)
     try:
         with tempfile.TemporaryDirectory(prefix='unionasm_') as td:
             tdir = Path(td)
@@ -1022,20 +1053,35 @@ def _assemble_union_video(original_video: Path, final_audio: Path,
                     print(f"  [贴字告警] {w}")
                 video_for_mux = burned_tmp
 
-            # 3) mux：final.mp3 整轨 + logo（与 Step 3 同款）
+            # 3) mux：final.mp3 整轨 + logo（与 Step 3 同款）。先写产物同目录
+            #    临时件，验收通过才原子替换正式产物；失败保留旧产物。
             try:
                 mux_audio_into_video(
-                    video_for_mux, final_audio, out_path,
+                    video_for_mux, final_audio, tmp_path,
                     logo_png=logo_png, logo_corner=logo_corner,
                     logo_hold=logo_hold, logo_fade=logo_fade,
                     logo_rest=logo_rest, logo_pop=logo_pop)
             except Exception as exc:
                 return f"混音失败: {exc}"
-            return _validate_union_output(out_path, n_total_frames, target_wh)
+            reason = _validate_union_output(tmp_path, n_total_frames, target_wh)
+            if reason is not None:
+                return reason
+            try:
+                tmp_path.replace(out_path)
+            except OSError as exc:
+                # 归入 reason 协议走调用方既有重试环（如 Windows 目标文件被
+                # 占用）；临时件残留由 finally 尽力清理，下轮 -y 覆盖可接受
+                return f"装配产物落盘替换失败: {exc}"
+            return None
     except RuntimeError as exc:
         return str(exc)
     except Exception as exc:
         return f"并集装配失败: {exc}"
+    finally:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def _lipsync_process_language_union(
@@ -1698,6 +1744,663 @@ def _subtitle_prepare_stage(video_data: dict[Path, dict],
 
 
 # ============================================================
+# Step 3.5：字幕替换装配（--replace-sub 单开：擦除原字幕 + 客户端贴字）
+# ============================================================
+
+def _subtitle_erase_all_done(segments_dir: Path,
+                             expected_ids: set[str]) -> bool:
+    """上次段级擦除是否全部成功（擦除结果凭据，防御式解析）。
+
+    期望段 = 字幕计划的全部 segment_id；对账 json
+    （subtitle-erase-result.json）的 segments 条目须全部 state=='done' 且
+    output 非空。文件缺失 / 解析失败 / 任一条目非 done / 缺 segment_id →
+    False（不跳过整段，重走擦除）。空期望集 → True。
+    """
+    if not expected_ids:
+        return True
+    result_path = (segments_dir / subu.SUBTITLE_DIRNAME /
+                   _SUBTITLE_ERASE_RESULT_FILENAME)
+    try:
+        payload = json.loads(result_path.read_text(encoding='utf-8'))
+        if not isinstance(payload, dict):
+            return False  # 对账顶层非对象：按解析失败处理
+        entries = payload.get('segments')
+        if not isinstance(entries, list):
+            return False
+        done: set[str] = set()
+        for entry in entries:
+            if not isinstance(entry, dict):
+                return False  # 条目非对象：按解析失败处理
+            sid = entry.get('segment_id')
+            if not sid:
+                return False  # 条目缺 segment_id：视同解析失败
+            if entry.get('state') != 'done' or not entry.get('output'):
+                return False
+            done.add(str(sid))
+    except Exception:
+        return False  # 对账缺失/解析失败：判未就绪
+    return expected_ids.issubset(done)
+
+
+def _subtitle_products_ready(video_path: Path, base_video: Path,
+                             segments_dir: Path, sub_plan: dict,
+                             target_codes: list[str],
+                             base_dims: tuple[int, int],
+                             n_total_frames: int,
+                             logo_png: Path | None) -> bool:
+    """全部目标语言的字幕替换成片是否已就绪（免重复切段/擦除/装配）。
+
+    判定：该语言翻译成片存在且 `_sub` 成片存在、mtime 新于字幕计划/风格
+    元数据/渲染就绪 SRT/基底视频/final.mp3/logo 与现存段切片/擦除段、
+    分辨率==基底、总帧数==基底帧数，且上次段级擦除全部成功（凭据防
+    「某段擦除失败 → 这次成功」被 mtime 闸误判已就绪永远跳过）。翻译成片
+    缺失的语言本次无工作，不计为「未就绪」。
+    """
+    expected_ids = {str(seg.get('segment_id'))
+                    for seg in sub_plan.get('segments') or []
+                    if seg.get('segment_id')}
+    erase_done = _subtitle_erase_all_done(segments_dir, expected_ids)
+    if not erase_done:
+        # 首轮无任何凭据时不提示（避免误导）；有上一轮痕迹才提示重试
+        if subu.erased_dir(segments_dir).is_dir() or \
+                (segments_dir / subu.SUBTITLE_DIRNAME /
+                 _SUBTITLE_ERASE_RESULT_FILENAME).is_file():
+            print("[提示] 上次字幕擦除未全部成功，本次重试")
+    plan_file = subu.plan_path(segments_dir)
+    style_meta = subu.style_meta_path(segments_dir)
+    clips = sorted(subu.subtitle_dir(segments_dir).glob('*.mp4'))
+    erased_dir = subu.erased_dir(segments_dir)
+    if erased_dir.is_dir():
+        clips += sorted(erased_dir.glob('*.mp4'))
+    any_work = not erase_done
+    for code in target_codes:
+        out_video = build_translated_output_path(video_path, video_path, code)
+        if not out_video.exists():
+            continue  # 该语言本次不产出
+        lang_dir_name = get_language_dir_name(code)
+        final_audio = segments_dir / lang_dir_name / FINAL_AUDIO_FILENAME
+        product = build_subtitle_output_path(out_video)
+        render_ready = segments_dir / lang_dir_name / _RENDER_READY_SRT_FILENAME
+        if not product.exists() or not final_audio.exists():
+            any_work = True
+            continue
+        refs = [plan_file, style_meta, render_ready, base_video, final_audio,
+                logo_png, *clips]
+        refs = [f for f in refs if f is not None and f.exists()]
+        if not refs or product.stat().st_mtime <= max(
+                f.stat().st_mtime for f in refs):
+            any_work = True
+            continue
+        try:
+            info = lsu.probe_video_stream(product)
+            frames = info['nb_frames'] or lsu.count_video_frames(product)
+        except Exception:
+            any_work = True
+            continue
+        if (info['width'], info['height']) != base_dims or \
+                abs(frames - n_total_frames) > 1:
+            any_work = True
+    return not any_work
+
+
+def _download_subtitle_erased(client, task_id: str, segments_dir: Path,
+                              remote_out_dir: str, result_path: Path,
+                              segments: list[dict], plan_file: Path,
+                              base_dims: tuple[int, int]) -> tuple[
+                                  dict[str, Path], list[str]]:
+    """解析擦除对账并下载段级擦除产物。
+
+    返回 ({segment_id: 本地路径}, 远端擦除文件相对路径列表)。
+    本地已有同帧数/同分辨率产物且新于字幕计划时复用（不重复下载）；帧数
+    复核不符不采用（该段保留原画面）。对账缺失/解析失败 → 空映射（全部
+    段按原画面装配，擦除残留可见入告警）。
+    """
+    seg_info: dict[str, tuple[int, int]] = {}  # sid -> (start_1based, n_frames)
+    for seg in segments:
+        sid = seg.get('segment_id')
+        if not sid:
+            continue
+        try:
+            f0, f1 = subu.segment_frame_range(seg)
+        except ValueError:
+            continue
+        seg_info[str(sid)] = (f0, f1 - f0 + 1)
+    erased: dict[str, Path] = {}
+    remote_files: list[str] = []
+    try:
+        payload = json.loads(result_path.read_text(encoding='utf-8'))
+        entries = payload.get('segments') if isinstance(payload, dict) else None
+        if not isinstance(entries, list):
+            entries = []
+    except Exception as e:
+        print(f"  [警告] 擦除对账文件不可读（按原画面装配）: {e}")
+        entries = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        sid = str(entry.get('segment_id') or '')
+        info = seg_info.get(sid)
+        if info is None:
+            continue
+        n_frames = info[1]
+        if entry.get('state') != 'done' or not entry.get('output'):
+            print(f"  [警告] 段 {sid} 擦除未成功"
+                  f"（{entry.get('reason') or '无原因'}）——该段保留原画面")
+            continue
+        name = Path(str(entry['output'])).name
+        remote_rel = f"{remote_out_dir}/{name}"
+        remote_files.append(remote_rel)
+        local = subu.erased_segment_path(segments_dir, name)
+        reuse = False
+        try:
+            if local.is_file() and \
+                    local.stat().st_mtime > plan_file.stat().st_mtime:
+                info_local = lsu.probe_video_stream(local)
+                frames = info_local['nb_frames'] or \
+                    lsu.count_video_frames(local)
+                reuse = (frames == n_frames and
+                         (info_local['width'],
+                          info_local['height']) == base_dims)
+        except Exception:
+            reuse = False
+        if not reuse:
+            try:
+                _atomic_download(client, task_id, remote_rel, local_path=local)
+                info_local = lsu.probe_video_stream(local)
+                frames = info_local['nb_frames'] or \
+                    lsu.count_video_frames(local)
+                if frames != n_frames:
+                    raise RuntimeError(f"帧数 {frames} != 段声明 {n_frames}")
+                if (info_local['width'], info_local['height']) != base_dims:
+                    raise RuntimeError("分辨率与基底视频不符")
+            except Exception as e:
+                print(f"  [警告] 段 {sid} 擦除产物下载/校验失败（{e}）"
+                      f"——该段保留原画面")
+                try:
+                    local.unlink()
+                except OSError:
+                    pass
+                continue
+        erased[sid] = local
+    return erased, remote_files
+
+
+def _validate_subtitle_output(path: Path, n_total_frames: int,
+                              base_dims: tuple[int, int],
+                              base_fps: float) -> str | None:
+    """字幕替换成片验收：音轨 / 帧率==基底 / 分辨率==基底 / 总帧数。"""
+    try:
+        info = lsu.probe_video_stream(path)
+    except RuntimeError as exc:
+        return str(exc)
+    if not lsu.probe_has_audio(path):
+        return "产物缺音轨"
+    if abs(info['fps'] - base_fps) > 0.05:
+        return f"帧率 {info['fps']:.3f} != 基底 {base_fps:.3f}"
+    if (info['width'], info['height']) != base_dims:
+        return (f"分辨率 {info['width']}x{info['height']} != 基底 "
+                f"{base_dims[0]}x{base_dims[1]}")
+    frames = info['nb_frames'] or lsu.count_video_frames(path)
+    if abs(frames - n_total_frames) > 1:
+        return f"总帧数 {frames} != 基底 {n_total_frames}（±1 容差）"
+    return None
+
+
+def _assemble_subtitle_video(base_video: Path, final_audio: Path,
+                             clip_paths: list[Path],
+                             clip_frames: list[tuple[int, int]],
+                             n_total_frames: int, fps: float, out_path: Path,
+                             *, base_dims: tuple[int, int], use_gpu: bool,
+                             render_ready_srt: Path, style_meta_src: Path,
+                             fonts_dir: Path, logo_png: Path | None,
+                             logo_corner: str, logo_hold: float,
+                             logo_fade: float, logo_rest: float,
+                             logo_pop: bool) -> str | None:
+    """字幕替换三段式装配：concat（基底+擦除段替换）→ 贴字 → mux。
+
+    基底 = 字幕计划帧域所属视频（纯单开=原片 / -v 同开=压缩件），帧号取
+    基底实测帧域（fps 由调用方 probe 传入，装配不做帧率转换）。擦除段缺失
+    的段不传入（按未覆盖区处理，保留原画面/残留字幕）。成功返回 None；
+    失败返回原因文本（产物同目录临时件装配→验收→原子替换，失败清理残件
+    并保留旧产物）。
+    """
+    if len(clip_paths) != len(clip_frames):
+        return (f"擦除段与帧区间数量不一致（{len(clip_paths)} vs "
+                f"{len(clip_frames)}）")
+    for clip in clip_paths:
+        if not clip.is_file():
+            return f"擦除段缺失: {clip}"
+    if not final_audio.is_file():
+        return f"最终音频缺失: {final_audio}"
+
+    try:
+        pieces = lsu.build_cover_pieces(n_total_frames, list(clip_frames),
+                                        fps=fps)
+    except ValueError as exc:
+        return f"覆盖区帧域非法: {exc}"
+    concat_flt = lsu.build_concat_filter(
+        pieces, base_index=0, clip_input_base=1, out_label='[vcat]', fps=fps)
+
+    if use_gpu:
+        vcodec_args = ['-c:v', 'h264_nvenc', '-preset', 'p5', '-cq', '19']
+    else:
+        vcodec_args = ['-c:v', 'libx264', '-preset', 'medium', '-crf', '18']
+
+    # 落盘临时件与正式产物同目录（跨盘 os.replace 会失败，不用 tempfile 目录）
+    tmp_path = out_path.with_name(out_path.stem + '.tmp' + out_path.suffix)
+    try:
+        with tempfile.TemporaryDirectory(prefix='subasm_') as td:
+            tdir = Path(td)
+            concat_tmp = tdir / 'concat.mp4'
+            burned_tmp = tdir / 'burned.mp4'
+            # 1) concat：基底（按帧号 trim，源网格）+ 擦除段 → 纯视频临时件
+            flt_file = tdir / 'concat.txt'
+            flt_file.write_text(concat_flt, encoding='utf-8')
+            args = ['-i', str(base_video)]
+            for clip in clip_paths:
+                args += ['-i', str(clip)]
+            args += ['-filter_complex_script', str(flt_file),
+                     '-map', '[vcat]', *vcodec_args,
+                     '-t', f"{n_total_frames / fps:.3f}",
+                     str(concat_tmp)]
+            _run_ffmpeg(args)
+
+            # 2) 贴字：render_ready.srt + style_meta + 本地字体目录；缺任一项跳过
+            video_for_mux = concat_tmp
+            if not render_ready_srt.is_file():
+                print(f"  [警告] 渲染就绪 SRT 缺失，本语言不贴字: "
+                      f"{render_ready_srt.name}")
+            elif not style_meta_src.is_file():
+                print(f"  [警告] 字幕风格元数据缺失，本语言不贴字: "
+                      f"{style_meta_src.name}")
+            elif not fonts_dir.is_dir():
+                print(f"  [警告] 字幕字体目录缺失，本语言不贴字（请放置字体到 "
+                      f"{fonts_dir}）")
+            else:
+                from subtitle_render import burn_subtitles  # 惰性导入（PIL/wheel）
+                warnings = burn_subtitles(concat_tmp, render_ready_srt,
+                                          style_meta_src, fonts_dir, burned_tmp)
+                for w in warnings:
+                    print(f"  [贴字告警] {w}")
+                video_for_mux = burned_tmp
+
+            # 3) mux：final.mp3 整轨 + logo（与 Step 3 同款）。先写产物同目录
+            #    临时件，验收通过才原子替换正式产物；失败保留旧产物。
+            try:
+                mux_audio_into_video(
+                    video_for_mux, final_audio, tmp_path,
+                    logo_png=logo_png, logo_corner=logo_corner,
+                    logo_hold=logo_hold, logo_fade=logo_fade,
+                    logo_rest=logo_rest, logo_pop=logo_pop)
+            except Exception as exc:
+                return f"混音失败: {exc}"
+            reason = _validate_subtitle_output(tmp_path, n_total_frames,
+                                               base_dims, fps)
+            if reason is not None:
+                return reason
+            try:
+                tmp_path.replace(out_path)
+            except OSError as exc:
+                # 归入 reason 协议走调用方既有重试环（如 Windows 目标文件被
+                # 占用）；临时件残留由 finally 尽力清理，下轮 -y 覆盖可接受
+                return f"装配产物落盘替换失败: {exc}"
+            return None
+    except RuntimeError as exc:
+        return str(exc)
+    except Exception as exc:
+        return f"字幕替换装配失败: {exc}"
+    finally:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _subtitle_cleanup_server(client, task_id: str,
+                             remote_files: list[str]) -> None:
+    """归档瘦身：删上传段切片/擦除段/对账文件远端件（尽力而为，失败仅告警）。"""
+    if not remote_files:
+        return
+    try:
+        client.delete_files(task_id, remote_files)
+    except Exception as e:
+        print(f"  [警告] 服务端字幕擦除临时文件删除失败: {e}")
+
+
+def _run_subtitle_stage(
+    video_data: dict[Path, dict],
+    skipped_videos: list[Path],
+    target_codes: list[str],
+    server_url: str,
+    *,
+    task_id_dir: Path | None = None,
+    enable_visual_diarization: bool = False,
+    keep_server_files: bool = False,
+    logo_png: Path | None = None,
+    logo_corner: str = "auto",
+    logo_hold: float = 60.0,
+    logo_fade: float = 1.0,
+    logo_rest: float = 2.0,
+    logo_pop: bool = True,
+    use_gpu: bool = False,
+) -> None:
+    """Step 3.5：字幕替换（--replace-sub 单开；双开由 Step 4 承载）。
+
+    流程：字幕计划可用性校验（复用序：加载 → 空段告警跳过 → 陈旧跳过 →
+    帧域与基底差 >1 告警）→ 源网格直切段（帧数钉死）→ 上传 → 现有 1:1
+    erase_batch 原样执行 → 下载段级擦除产物 → 逐语言三段式装配（concat
+    基底+擦除段替换 → 贴字 → 混音）→ `{stem}_translated_{lang}_sub.mp4`。
+
+    基底裁定（总控 2026-12-03）：纯单开（无 -v 无 --lipsync）= 原片（压缩
+    件源帧率保域 → 原片基底、原分辨率）；-v 同开 = Step 1 压缩件（720/25
+    域，与并集链交付口径一致）。基底帧率与 plan 的 analyze_fps 非同一帧域
+    （容差 0.01，只吸收记法噪声）时：纯单开回退压缩件（域恒匹配，720p
+    交付），压缩件也缺/不符 → 跳过该视频（帧域无法对齐不错位出片）。n_total 与装配 fps 均取基底 probe 实测。
+
+    失败一律「警告并继续」（翻译成片照常交付）：段擦除失败/产物不可用 →
+    该段保留原画面（残留字幕可见）；装配失败重试一次，仍失败保留旧产物；
+    Ctrl+C 通知服务端取消后原样上抛（外层统一走 130 退出链路）。
+    """
+    from audio_translate import _compute_dest_dir, _load_task_id
+    from remote_client import RemoteScriptClient
+
+    all_entries = list(video_data.items()) + [
+        (v, {"upload": v.with_suffix(".mp3")}) for v in skipped_videos
+    ]
+
+    client = RemoteScriptClient(server_url)
+    succeeded: list[str] = []
+    failures: list[tuple[str, str]] = []
+    skipped = 0
+
+    for video_path, _data in all_entries:
+        task_id = _load_task_id(video_path, task_id_dir=task_id_dir)
+        if not task_id:
+            print(f"[警告] 未找到 task_id，跳过字幕替换: {video_path.name}")
+            skipped += 1
+            continue
+        dest_dir = _compute_dest_dir(video_path)
+        segments_dir = build_segments_dir(video_path)
+        label = video_path.name
+        sub_plan_file = subu.plan_path(segments_dir)
+        sub_plan, plan_err = subu.load_subtitle_plan(sub_plan_file)
+        if sub_plan is None:
+            print(f"[警告] 字幕计划不可用（{plan_err}），跳过字幕替换: {label}")
+            skipped += 1
+            continue
+        segments = sub_plan.get('segments') or []
+        if not segments:
+            print(f"[提示] 字幕计划零检出（空 segments），跳过字幕替换: {label}")
+            skipped += 1
+            continue
+        stale = subu.plan_staleness_reason(
+            sub_plan, subu.load_plan_meta(subu.plan_meta_path(segments_dir)),
+            None)
+        if stale is not None:
+            print(f"[警告] 字幕计划陈旧（{stale}），跳过字幕替换: {label}")
+            skipped += 1
+            continue
+
+        # 基底裁定：纯单开=原片；-v 同开=Step 1 压缩件（压缩失败回退原片）
+        compressed = build_compressed_upload_path(video_path)
+        base_video = (compressed
+                      if (enable_visual_diarization and compressed.is_file())
+                      else video_path)
+        try:
+            base_info = lsu.probe_video_stream(base_video)
+        except Exception as e:
+            print(f"[警告] 基底视频探测失败，跳过字幕替换 {label}: {e}")
+            skipped += 1
+            continue
+
+        # 帧率域闸：字幕 plan 在分析件（Step 1 压缩件）帧域生成。纯单开以
+        # 原片作基底仅当帧率域匹配；不匹配（NTSC 29.97 源被取整压缩成
+        # 30fps 网格后 plan=30、原片=29.97，帧号换算随时长渐进漂移）→ 基底
+        # 回退压缩件（域恒匹配，720p 交付）；压缩件也缺/不符 → 跳过该视频
+        # （不错位出片，翻译照常）。analyze_fps 缺失按不匹配处理（防御）。
+        try:
+            analyze_fps = float(sub_plan.get('analyze_fps') or 0)
+        except (TypeError, ValueError):
+            analyze_fps = 0.0
+
+        def _fps_domain_ok(info: dict) -> bool:
+            # 容差只吸收浮点/记法噪声（如 29.97002997 vs 29.97），必须远小于
+            # 整数帧率网格差：NTSC 29.97 与取整压缩的 30 网格相差 0.03，若
+            # 用 0.5 容差会把本闸要防的帧域错位判成匹配
+            cand_fps = float(info['fps'] or 0)
+            return (cand_fps > 0 and analyze_fps > 0
+                    and abs(analyze_fps - cand_fps) <= 0.01)
+
+        if not _fps_domain_ok(base_info):
+            fallback_info = None
+            if base_video == video_path and compressed.is_file():
+                try:
+                    fallback_info = lsu.probe_video_stream(compressed)
+                except Exception:
+                    fallback_info = None
+            if fallback_info is not None and _fps_domain_ok(fallback_info):
+                print(f"[警告] 源帧率与字幕计划帧域不符（原片 "
+                      f"{float(base_info['fps'] or 0):g}fps vs 计划 "
+                      f"{analyze_fps:g}fps），以压缩件为基底（720p 交付）"
+                      f"防帧域错位")
+                base_video, base_info = compressed, fallback_info
+            else:
+                print(f"[警告] 源帧率与字幕计划帧域不符（基底 "
+                      f"{float(base_info['fps'] or 0):g}fps vs 计划 "
+                      f"{analyze_fps:g}fps），字幕替换不生效（帧域无法对齐），"
+                      f"跳过该视频: {label}")
+                skipped += 1
+                continue
+
+        base_dims = (base_info['width'], base_info['height'])
+        fps = float(base_info['fps'] or 0)
+        if fps <= 0:
+            print(f"[警告] 基底视频帧率不可用，跳过字幕替换: {label}")
+            skipped += 1
+            continue
+        n_total = base_info['nb_frames'] or lsu.count_video_frames(base_video)
+        try:
+            plan_frames = int(sub_plan['analyze_frame_count'])
+        except (KeyError, TypeError, ValueError):
+            plan_frames = n_total
+        if abs(plan_frames - n_total) > 1:
+            print(f"  [警告] 字幕计划帧数 {plan_frames} 与基底视频 {n_total} "
+                  f"相差 >1（装配以基底实测为准）")
+
+        if _subtitle_products_ready(video_path, base_video, segments_dir,
+                                    sub_plan, target_codes, base_dims,
+                                    n_total, logo_png):
+            print(f"  字幕替换成片已全部就绪，跳过（{label}）")
+            continue
+
+        # 1) 切段（源网格直切：无 fps 滤镜、无 scale，帧数钉死）
+        try:
+            print(f"  切字幕段 {len(segments)} 个（{label}，源帧率 "
+                  f"{fps:g}fps、原分辨率，帧数钉死）...")
+            clips = subu.cut_segment_clips(base_video, sub_plan, segments_dir,
+                                           video_path.stem, fps=fps)
+        except KeyboardInterrupt:
+            raise
+        except Exception as e:
+            print(f"[警告] 字幕段切片失败 {label}: {e}，跳过字幕替换")
+            failures.append((label, f"cut_segments: {e}"))
+            continue
+
+        remote_sub_dir = f"{dest_dir}/segments/{subu.SUBTITLE_DIRNAME}"
+        remote_plan = f"{remote_sub_dir}/{subu.SUBTITLE_PLAN_FILENAME}"
+        remote_out_dir = f"{remote_sub_dir}/{subu.SUBTITLE_ERASED_DIRNAME}"
+        remote_files: list[str] = []
+
+        # 2) 上传 plan + 段切片（上传失败重试一次，镜像并集链先例）
+        upload_ok = True
+        try:
+            client.upload(sub_plan_file, task_id=task_id, dest_path=remote_plan)
+        except Exception as e:
+            print(f"  [警告] 字幕计划上传失败（{e}）——本次跳过擦除，"
+                  f"原字幕残留可见")
+            upload_ok = False
+        if upload_ok:
+            for attempt in (1, 2):
+                try:
+                    for clip in clips:
+                        rel = f"{remote_sub_dir}/{clip.name}"
+                        client.upload(clip, task_id=task_id, dest_path=rel)
+                        if rel not in remote_files:
+                            remote_files.append(rel)
+                    break
+                except Exception as e:
+                    if attempt == 2:
+                        print(f"  [警告] 字幕段切片上传失败（{e}）——"
+                              f"本次跳过擦除，原字幕残留可见")
+                        upload_ok = False
+                    else:
+                        print(f"  [提示] 字幕段切片上传第 1 次失败（{e}），"
+                              f"重试一次")
+
+        # 3) 段级擦除（现有 1:1 erase_batch 原样用）→ 下载擦除段
+        result_path = (segments_dir / subu.SUBTITLE_DIRNAME /
+                       _SUBTITLE_ERASE_RESULT_FILENAME)
+        erased: dict[str, Path] = {}
+        if upload_ok:
+            print(f"远程字幕擦除: {label}（{len(segments)} 段）...")
+            try:
+                _run_remote_script(
+                    client, "subtitle_stage.py",
+                    ["erase_batch", remote_sub_dir, remote_plan,
+                     remote_out_dir],
+                    task_id, "字幕擦除", ok_codes=(0, 8))
+            except KeyboardInterrupt:
+                raise
+            except Exception as e:
+                print(f"  [警告] 字幕擦除失败（{e}）——原字幕残留可见")
+            # 对账文件：先删旧本地副本，防下载失败误读上一轮结果
+            try:
+                result_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            result_rel = f"{remote_out_dir}/{_SUBTITLE_ERASE_RESULT_FILENAME}"
+            try:
+                _atomic_download(client, task_id, result_rel, result_path)
+                remote_files.append(result_rel)
+            except Exception as e:
+                print(f"  [警告] 擦除对账文件下载失败（按原画面装配）: {e}")
+            erased, erased_remote = _download_subtitle_erased(
+                client, task_id, segments_dir, remote_out_dir, result_path,
+                segments, sub_plan_file, base_dims)
+            remote_files.extend(erased_remote)
+        else:
+            # 上传失败轮跳过擦除：旧本地对账（上一轮全 done）同步作废，防
+            # 降级轮「原字幕+新贴字」成片凭旧凭据被就绪闸永久误判（凭据
+            # 自卫生，镜像上行擦除前删除）
+            try:
+                result_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+        # 可用擦除段 → (segment_id, 0-based 含端帧区间)，逐语言共用
+        covered: list[tuple[str, tuple[int, int]]] = []
+        for seg in segments:
+            sid = seg.get('segment_id')
+            if not isinstance(sid, str) or sid not in erased:
+                continue
+            try:
+                f0, f1 = subu.segment_frame_range(seg)
+            except ValueError:
+                continue
+            if f0 < 0 or f1 >= n_total:
+                # 计划帧域与基底差 ±1 的边界段：超出基底即该段保留原画面，
+                # 防装配覆盖区越界（装配仍以基底实测帧域为准）
+                print(f"  [警告] 段 {sid} 帧域 [{f0},{f1}] 超出基底帧域 "
+                      f"0..{n_total - 1}——该段保留原画面")
+                continue
+            covered.append((sid, (f0, f1)))
+
+        # 4) 逐语言三段式装配
+        for code in target_codes:
+            out_video = build_translated_output_path(video_path, video_path,
+                                                     code)
+            if not out_video.exists():
+                print(f"[警告] 翻译成片不存在，跳过该语言字幕替换: "
+                      f"{out_video.name}")
+                skipped += 1
+                continue
+            lang_dir_name = get_language_dir_name(code)
+            final_audio = segments_dir / lang_dir_name / FINAL_AUDIO_FILENAME
+            if not final_audio.exists():
+                print(f"[警告] 最终音频缺失，跳过该语言字幕替换: {final_audio}")
+                failures.append((f"{label} ({code})", "final.mp3 缺失"))
+                continue
+            product = build_subtitle_output_path(out_video)
+            render_ready = (segments_dir / lang_dir_name /
+                            _RENDER_READY_SRT_FILENAME)
+            clip_paths = [erased[sid] for sid, _ in covered]
+            clip_frames = [rng for _, rng in covered]
+
+            # 装配幂等：产物新于全部输入且帧数/分辨率一致 → 跳过
+            if product.exists():
+                refs = [sub_plan_file, subu.style_meta_path(segments_dir),
+                        render_ready, base_video, final_audio, logo_png,
+                        *clip_paths]
+                refs = [f for f in refs if f is not None and f.exists()]
+                if refs and product.stat().st_mtime > max(
+                        f.stat().st_mtime for f in refs):
+                    try:
+                        info = lsu.probe_video_stream(product)
+                        frames = info['nb_frames'] or \
+                            lsu.count_video_frames(product)
+                        fresh = ((info['width'], info['height']) == base_dims
+                                 and abs(frames - n_total) <= 1)
+                    except Exception:
+                        fresh = False
+                    if fresh:
+                        print(f"  字幕替换成片已就绪，跳过: {product.name}")
+                        succeeded.append(
+                            f"{label} ({code}): 跳过（已就绪）")
+                        continue
+
+            for attempt in (1, 2):
+                print(f"  装配字幕替换成片: {product.name}（覆盖 "
+                      f"{len(clip_paths)}/{len(segments)} 段：擦除段替换"
+                      f"+贴字+混音）...")
+                reason = _assemble_subtitle_video(
+                    base_video, final_audio, clip_paths, clip_frames,
+                    n_total, fps, product, base_dims=base_dims,
+                    use_gpu=use_gpu, render_ready_srt=render_ready,
+                    style_meta_src=subu.style_meta_path(segments_dir),
+                    fonts_dir=FONTS_DIR, logo_png=logo_png,
+                    logo_corner=logo_corner, logo_hold=logo_hold,
+                    logo_fade=logo_fade, logo_rest=logo_rest,
+                    logo_pop=logo_pop)
+                if reason is None:
+                    print(f"  字幕替换成片已保存: {product}")
+                    break
+                print(f"  [装配失败·第 {attempt} 次] {reason}")
+            else:
+                print(f"[警告] 字幕替换装配两次失败，保留旧产物: "
+                      f"{product.name}")
+                failures.append((f"{label} ({code})", "装配两次失败"))
+                continue
+
+            missing = len(segments) - len(clip_paths)
+            if missing:
+                failures.append((f"{label} ({code})",
+                                 f"{missing} 段擦除失败/不可用"
+                                 f"（该段保留原画面）"))
+            else:
+                succeeded.append(f"{label} ({code}): 覆盖 "
+                                 f"{len(clip_paths)}/{len(segments)} 段")
+
+        # 远端临时件清理（上传段切片/擦除段/对账；调试模式保留）
+        if not keep_server_files:
+            _subtitle_cleanup_server(client, task_id, remote_files)
+
+    print(f"--- 字幕替换汇总: 成功 {len(succeeded)} / 跳过 {skipped} / "
+          f"失败 {len(failures)} ---")
+    for name, reason in failures:
+        print(f"  失败: {name} —— {reason}")
+
+
+# ============================================================
 # 主流程
 # ============================================================
 
@@ -1821,6 +2524,13 @@ def process_video_pipeline(
                     video_path, target_codes,
                     build_translated_output_path, build_lipsync_output_path):
                 print(f"[新任务] 删除口型产物: {f.name}")
+
+            # 字幕替换成片（`_sub`）一并删除；segments/subtitle/ 随下方
+            # segments 整体删除覆盖
+            for f in subu.delete_subtitle_products(
+                    video_path, target_codes,
+                    build_translated_output_path, build_subtitle_output_path):
+                print(f"[新任务] 删除字幕替换产物: {f.name}")
 
             # 删除 segments 目录（ASR / TTS / 翻译等所有中间结果）
             segments_dir = build_segments_dir(video_path)
@@ -2227,6 +2937,33 @@ def process_video_pipeline(
                 print(f"[错误] 处理 {video_path.name} ({code}) 失败: {e}")
 
     _log(f"Step 3 完成，耗时 {_format_duration(time.perf_counter() - step_start)}")
+
+    # ── Step 3.5: 字幕替换（--replace-sub 单开；双开由 Step 4 承载）──
+    # 条件：--replace-sub 且未开 --lipsync（-v + --replace-sub 无 --lipsync
+    # 也走本步）。擦除原字幕 + 客户端贴字产出 `_sub` 成片；翻译成片照常交付，
+    # 失败一律警告并继续。必须早于 US3 归档（复用服务端任务目录做擦除）。
+    if replace_sub and not lipsync:
+        step_start = time.perf_counter()
+        _log("--- Step 3.5: 字幕替换 ---")
+        try:
+            _run_subtitle_stage(
+                video_data, skipped_videos, target_codes, server_url,
+                task_id_dir=task_id_dir,
+                enable_visual_diarization=enable_visual_diarization,
+                keep_server_files=keep_server_files,
+                logo_png=logo_png,
+                logo_corner=burn_logo_corner,
+                logo_hold=burn_logo_hold,
+                logo_fade=burn_logo_fade,
+                logo_rest=burn_logo_rest,
+                logo_pop=burn_logo_pop,
+                use_gpu=use_gpu)
+        except KeyboardInterrupt:
+            raise
+        except Exception as e:
+            # 兜底：阶段级异常也不中断已完成的翻译成片交付
+            print(f"[警告] 字幕替换阶段异常，已跳过: {e}")
+        _log(f"Step 3.5 完成，耗时 {_format_duration(time.perf_counter() - step_start)}")
 
     # ── Step 4: 口型对齐（可选）────────────────────
     # 必须早于 US3 归档：口型阶段要复用服务端任务目录（上传压缩视频/高清切片、

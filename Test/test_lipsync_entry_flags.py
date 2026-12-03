@@ -18,8 +18,16 @@
   中不存在 lipsync_full_rerun / lipsync_full_res。
 - Step 4 组装面：process_video_pipeline 以空视频列表离线跑，断言
   --lipsync-reanalyze / --lipsync-clear-cache 进入 _run_lipsync_stage 的 kwargs。
-- 上传路径面：_need_compressed_upload 真值表——-v 或 --lipsync 任一开启即压缩上传。
-- 命名面：口型成片后缀恒 `.mp4`（非 mp4 源不沿用源后缀）。
+- 上传路径面：_need_compressed_upload 真值表——-v / --lipsync /
+  --replace-sub 任一开启即压缩上传。
+- 字幕替换开关面：三管线入口暴露 --replace-sub / --no-replace-sub
+  （BooleanOptionalAction、默认开），说明逐字一致，并原样透传
+  replace_sub（带 / 不带 --no-replace-sub 两情形）。
+- 云端 runner 对称面：口型专用 runner（内部工具/cloud_lipsync_runner.py）
+  不进翻译主流程，不新增 --replace-sub、不向 _run_lipsync_stage 传
+  replace_sub（保持纯口型路径）。
+- 命名面：口型成片后缀恒 `.mp4`（非 mp4 源不沿用源后缀）；字幕替换成片
+  后缀恒 `_sub.mp4`。
 
 跑法：
     cd 对外客户端 && PYTHONIOENCODING=utf-8 \
@@ -175,6 +183,31 @@ class TestHelpSurface(unittest.TestCase):
                 self.assertIn("本地装配", help_text)
                 self.assertNotIn("直传", help_text)
 
+    def test_replace_sub_flag_exposed_and_optional(self):
+        """三入口暴露 --replace-sub / --no-replace-sub，BooleanOptionalAction、默认开。"""
+        for entry in self.ENTRYPOINTS:
+            with self.subTest(entry=entry):
+                opts = _options(self.parsers[entry])
+                self.assertIn("--replace-sub", opts,
+                              f"{entry} 缺少 --replace-sub")
+                self.assertIn("--no-replace-sub", opts,
+                              f"{entry} 缺少 --no-replace-sub（BooleanOptionalAction 自动生成）")
+                action = opts["--replace-sub"]
+                self.assertIsInstance(action, argparse.BooleanOptionalAction)
+                self.assertIs(opts["--no-replace-sub"], action)
+                self.assertIs(action.default, True)
+
+    def test_replace_sub_help_identical(self):
+        """三入口 --replace-sub 的说明逐字相同、非空，且提字幕分析/贴字。"""
+        helps = []
+        for entry in self.ENTRYPOINTS:
+            action = _options(self.parsers[entry])["--replace-sub"]
+            self.assertTrue(action.help)
+            self.assertIn("字幕", action.help)
+            helps.append(action.help)
+        self.assertEqual(len(set(helps)), 1, helps)
+        self.assertIn("贴字", helps[0])
+
     def test_entry_help_exits_zero(self):
         """三入口 --help 子进程冒烟：退出码必须为 0。"""
         env = dict(os.environ)
@@ -278,6 +311,20 @@ class TestFlagPassthrough(unittest.TestCase):
                 self.assertNotIn("lipsync_full_rerun", kwargs)
                 self.assertNotIn("lipsync_full_res", kwargs)
 
+    def test_replace_sub_forwarded_true_by_default(self):
+        """--replace-sub 默认开：三入口透传 replace_sub=True。"""
+        for entry in TestHelpSurface.ENTRYPOINTS:
+            with self.subTest(entry=entry):
+                kwargs = self._invoke(entry, [])
+                self.assertIs(kwargs.get("replace_sub"), True)
+
+    def test_replace_sub_forwarded_false(self):
+        """--no-replace-sub：三入口透传 replace_sub=False。"""
+        for entry in TestHelpSurface.ENTRYPOINTS:
+            with self.subTest(entry=entry):
+                kwargs = self._invoke(entry, ["--no-replace-sub"])
+                self.assertIs(kwargs.get("replace_sub"), False)
+
     def test_reanalyze_only_keeps_clear_cache_false(self):
         """只带 --lipsync-reanalyze：重分析为真、清缓存不被串成真。"""
         for entry in TestHelpSurface.ENTRYPOINTS:
@@ -339,21 +386,54 @@ class TestStep4Kwargs(unittest.TestCase):
 
 
 class TestNeedCompressedUpload(unittest.TestCase):
-    """Step 1 上传路径：-v 或 --lipsync 任一开启即压缩上传。"""
+    """Step 1 上传路径：-v / --lipsync / --replace-sub 任一开启即压缩上传。"""
 
     def test_truth_table(self):
         cases = [
-            # (visual, lipsync, expect)
-            (False, False, False),
-            (False, True, True),
-            (True, False, True),
-            (True, True, True),
+            # (visual, lipsync, replace_sub, expect)
+            (False, False, False, False),
+            (False, False, True, True),
+            (False, True, False, True),
+            (True, False, False, True),
+            (True, False, True, True),
+            (False, True, True, True),
+            (True, True, True, True),
         ]
-        for visual, lipsync, expect in cases:
-            with self.subTest(visual=visual, lipsync=lipsync):
+        for visual, lipsync, replace_sub, expect in cases:
+            with self.subTest(visual=visual, lipsync=lipsync,
+                              replace_sub=replace_sub):
                 self.assertIs(
-                    video_translate._need_compressed_upload(visual, lipsync),
+                    video_translate._need_compressed_upload(
+                        visual, lipsync, replace_sub),
                     expect)
+
+    def test_replace_sub_defaults_false(self):
+        """形参默认 False：不改签名的既有调用方行为不变。"""
+        self.assertIs(
+            video_translate._need_compressed_upload(False, False), False)
+
+
+class TestCloudRunnerSymmetry(unittest.TestCase):
+    """云端口型专用 runner：不进翻译主流程，保持纯口型路径（不传 replace_sub）。
+
+    内部工具/cloud_lipsync_runner.py 仅复用 _run_lipsync_stage 做单视频口型
+    生成（SSH 替代 HTTP 传输），不经过 --replace-sub 的四模式压缩/Step 3.5
+    编排：不新增该开关、调用参数保持默认 False（纯口型 span 路径）。
+    """
+
+    CL_RUNNER = CLIENT_ROOT.parent / "内部工具" / "cloud_lipsync_runner.py"
+
+    def test_cloud_runner_stays_lipsync_only(self):
+        if not self.CL_RUNNER.is_file():
+            self.skipTest(f"云端 runner 不在当前检出: {self.CL_RUNNER}")
+        src = self.CL_RUNNER.read_text(encoding="utf-8")
+        self.assertNotIn("--replace-sub", src)
+        start = src.find("_run_lipsync_stage(")
+        self.assertGreaterEqual(start, 0)
+        end = src.find(")", start)
+        self.assertGreaterEqual(end, 0)
+        call = src[start:end + 1]
+        self.assertNotIn("replace_sub", call)
 
 
 class TestLipsyncOutputSuffix(unittest.TestCase):
@@ -368,6 +448,17 @@ class TestLipsyncOutputSuffix(unittest.TestCase):
             video_translate.build_lipsync_output_path(
                 Path("X_translated_zh.mp4")),
             Path("X_translated_zh_lipsync.mp4"))
+
+    def test_subtitle_output_suffix(self):
+        """字幕替换成片后缀恒 `_sub.mp4`（镜像 _lipsync 命名）。"""
+        self.assertEqual(
+            video_translate.build_subtitle_output_path(
+                Path("X_translated_zh.mkv")),
+            Path("X_translated_zh_sub.mp4"))
+        self.assertEqual(
+            video_translate.build_subtitle_output_path(
+                Path("X_translated_zh.mp4")),
+            Path("X_translated_zh_sub.mp4"))
 
 
 if __name__ == "__main__":
