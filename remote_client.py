@@ -505,10 +505,11 @@ class RemoteScriptClient:
 
             if info["status"] in ("done", "failed", "cancelled"):
                 if info["status"] != "done":
-                    raise RuntimeError(
-                        f"任务 {task_id} 状态: {info['status']}\n"
-                        f"stderr: {info.get('stderr', '')}"
-                    )
+                    msg = f"任务 {task_id} 状态: {info['status']}"
+                    stderr = (info.get("stderr") or "").strip()
+                    if stderr:
+                        msg += f"\nstderr: {stderr}"
+                    raise RuntimeError(msg)
                 return info
 
             # 活跃度超时：长时间无新输出

@@ -198,6 +198,7 @@ def _lipsync_try_download(client, task_id: str, remote_path: str,
     """尽力下载报告类文件；成功返回 True，失败仅告警（不影响产物交付与失败归类）。
 
     成功与失败分支都调用：口型服务判「无合格说话区间」等情形只有报告里的拒因。
+    分析执行整体失败时远端无报告（404 走提示分支，不算警告）。
     返回值供失败路径清理决策：报告已下载到本地才允许删远端份。
     """
     try:
@@ -205,7 +206,13 @@ def _lipsync_try_download(client, task_id: str, remote_path: str,
         print(f"  质量报告已保存: {local_path.name}")
         return True
     except Exception as e:
-        print(f"  [警告] 质量报告下载失败（不影响口型产物）: {e}")
+        status_code = getattr(getattr(e, "response", None), "status_code", None)
+        if status_code == 404:
+            # 分析执行整体失败时远端无报告（脚本崩溃/服务不可达都到不了写报告那步），
+            # 属预期缺失，提示即可；「无合格说话区间」拒因场景脚本正常收尾、报告存在，不走本分支
+            print("  [提示] 质量报告不存在（分析未产出报告，不影响口型产物）")
+        else:
+            print(f"  [警告] 质量报告下载失败（不影响口型产物）: {e}")
         return False
 
 
@@ -1411,7 +1418,7 @@ def _run_lipsync_stage(
         except Exception as e:
             # 文案覆盖 4a 全过程（远程分析 / 旧 span 产物删净 / plan 存档），
             # 不只「分析」本身（删除失败也走本分支）
-            print(f"[警告] 口型计划就绪失败（分析/旧产物清理）{label}: {e}，跳过并继续")
+            print(f"[警告] 口型计划就绪失败（分析/旧产物清理）{label}，跳过并继续：{e}")
             failures.append((label, f"prepare_plan: {e}"))
             continue
 
@@ -1527,7 +1534,7 @@ def _run_lipsync_stage(
             except KeyboardInterrupt:
                 raise
             except Exception as e:
-                print(f"[警告] 对口型失败 {label} ({code}): {e}，跳过并继续")
+                print(f"[警告] 对口型失败 {label} ({code})，跳过并继续：{e}")
                 failures.append((f"{label} ({code})", str(e)))
                 continue
 
