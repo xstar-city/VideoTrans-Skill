@@ -7,11 +7,14 @@
 覆盖：
 - --help 面：捕获三个管线入口（video_translate.py / batch_video_translate.py /
   video_translate_basic.py）的 ArgumentParser，断言它们均暴露 --lipsync、
-  --lipsync-clear-cache、--lipsync-reanalyze（均为 store_true），且不再暴露
+  --lipsync-clear-cache、--lipsync-reanalyze（--lipsync-clear-cache / --lipsync-reanalyze
+  均为 store_true；--lipsync 在 video_translate.py / batch_video_translate.py 为
+  store_true 默认关，在 video_translate_basic.py 为 BooleanOptionalAction 默认开，
+  2026-12-04 拍板），且不再暴露
   --lipsync-full-rerun / --lipsync-full-res；--lipsync 的说明均含 1920、
   压缩视频与本地装配等分轨两阶段表述、不含「直传」字样、不含
-  --lipsync-full-res；三个入口的同名开关说明（--lipsync /
-  --lipsync-clear-cache / --lipsync-reanalyze）各自逐字相同。
+  --lipsync-full-res；--lipsync-clear-cache / --lipsync-reanalyze 说明三入口逐字相同；
+  --lipsync 说明完整版与批量逐字一致，basic 因默认分化单独成文。
   另跑三入口 --help 子进程冒烟，退出码必须为 0。
 - 透传面：三个入口把 --lipsync / --lipsync-clear-cache / --lipsync-reanalyze
   原样透传给 process_video_pipeline 的 kwargs（带/不带开关两种情形）；kwargs
@@ -21,7 +24,7 @@
 - 上传路径面：_need_compressed_upload 真值表——-v / --lipsync /
   --replace-sub 任一开启即压缩上传。
 - 字幕替换开关面：三管线入口暴露 --replace-sub / --no-replace-sub
-  （BooleanOptionalAction、默认开），说明逐字一致，并原样透传
+  （BooleanOptionalAction，三入口默认关——2026-12-04 拍板：字幕替换全入口默认不做），说明逐字一致，并原样透传
   replace_sub（带 / 不带 --no-replace-sub 两情形）。
 - 云端 runner 对称面：口型专用 runner（内部工具/cloud_lipsync_runner.py）
   不进翻译主流程，不新增 --replace-sub、不向 _run_lipsync_stage 传
@@ -116,25 +119,50 @@ class TestHelpSurface(unittest.TestCase):
         for entry in self.ENTRYPOINTS:
             with self.subTest(entry=entry):
                 opts = _options(self.parsers[entry])
-                for flag in ("--lipsync", "--lipsync-clear-cache",
-                             "--lipsync-reanalyze"):
+                for flag in ("--lipsync-clear-cache", "--lipsync-reanalyze"):
                     # 不用 assertIn(opts)：失败信息会把整个选项字典连语种码全打出来
                     self.assertTrue(flag in opts,
                                     f"{entry} 缺少口型开关 {flag}"
                                     f"（现有：{sorted(opts)}）")
                     self.assertIsInstance(
                         opts[flag], argparse._StoreTrueAction)
+                self.assertTrue("--lipsync" in opts,
+                                f"{entry} 缺少口型开关 --lipsync"
+                                f"（现有：{sorted(opts)}）")
                 for flag in OLD_FLAGS:
                     self.assertNotIn(flag, opts, f"{entry} 不应再暴露旧开关 {flag}")
 
+    def test_lipsync_action_and_default_per_entry(self):
+        """--lipsync 动作与默认：完整版/批量 store_true 默认关，basic BooleanOptionalAction 默认开。"""
+        expectations = {
+            "video_translate.py": (argparse._StoreTrueAction, False),
+            "batch_video_translate.py": (argparse._StoreTrueAction, False),
+            "video_translate_basic.py": (argparse.BooleanOptionalAction, True),
+        }
+        for entry, (action_cls, default) in expectations.items():
+            with self.subTest(entry=entry):
+                opts = _options(self.parsers[entry])
+                action = opts["--lipsync"]
+                self.assertIsInstance(action, action_cls)
+                self.assertIs(action.default, default)
+                if action_cls is argparse.BooleanOptionalAction:
+                    self.assertIn("--no-lipsync", opts)
+
     def test_lipsync_help_identical(self):
-        """三管线入口 --lipsync 的说明逐字相同且非空。"""
+        """完整版/批量 --lipsync 的说明逐字相同且非空（basic 默认分化，见下）。"""
         helps = []
-        for entry in self.ENTRYPOINTS:
+        for entry in ("video_translate.py", "batch_video_translate.py"):
             action = _options(self.parsers[entry])["--lipsync"]
             self.assertTrue(action.help)
             helps.append(action.help)
         self.assertEqual(len(set(helps)), 1, helps)
+
+    def test_basic_lipsync_help_matches_default(self):
+        """basic --lipsync 说明如实反映默认开与 --no-lipsync 退出路径。"""
+        help_text = _options(self.parsers["video_translate_basic.py"])["--lipsync"].help
+        self.assertTrue(help_text)
+        self.assertIn("默认开启", help_text)
+        self.assertIn("--no-lipsync", help_text)
 
     def test_lipsync_clear_cache_help_identical(self):
         """三管线入口 --lipsync-clear-cache 的说明逐字相同且非空。"""
@@ -184,7 +212,7 @@ class TestHelpSurface(unittest.TestCase):
                 self.assertNotIn("直传", help_text)
 
     def test_replace_sub_flag_exposed_and_optional(self):
-        """三入口暴露 --replace-sub / --no-replace-sub，BooleanOptionalAction、默认开。"""
+        """三入口暴露 --replace-sub / --no-replace-sub，BooleanOptionalAction、默认关。"""
         for entry in self.ENTRYPOINTS:
             with self.subTest(entry=entry):
                 opts = _options(self.parsers[entry])
@@ -195,18 +223,26 @@ class TestHelpSurface(unittest.TestCase):
                 action = opts["--replace-sub"]
                 self.assertIsInstance(action, argparse.BooleanOptionalAction)
                 self.assertIs(opts["--no-replace-sub"], action)
-                self.assertIs(action.default, True)
+                self.assertIs(action.default, False)
 
     def test_replace_sub_help_identical(self):
-        """三入口 --replace-sub 的说明逐字相同、非空，且提字幕分析/贴字。"""
+        """完整版/批量 --replace-sub 的说明逐字相同、非空，且提字幕分析/贴字。"""
         helps = []
-        for entry in self.ENTRYPOINTS:
+        for entry in ("video_translate.py", "batch_video_translate.py"):
             action = _options(self.parsers[entry])["--replace-sub"]
             self.assertTrue(action.help)
             self.assertIn("字幕", action.help)
             helps.append(action.help)
         self.assertEqual(len(set(helps)), 1, helps)
         self.assertIn("贴字", helps[0])
+
+    def test_basic_replace_sub_help_matches_default(self):
+        """basic --replace-sub 说明如实反映默认关。"""
+        help_text = _options(self.parsers["video_translate_basic.py"])["--replace-sub"].help
+        self.assertTrue(help_text)
+        self.assertIn("字幕", help_text)
+        self.assertIn("贴字", help_text)
+        self.assertIn("默认关", help_text)
 
     def test_entry_help_exits_zero(self):
         """三入口 --help 子进程冒烟：退出码必须为 0。"""
@@ -305,18 +341,19 @@ class TestFlagPassthrough(unittest.TestCase):
         for entry in TestHelpSurface.ENTRYPOINTS:
             with self.subTest(entry=entry):
                 kwargs = self._invoke(entry, [])
-                self.assertIs(kwargs.get("lipsync"), False)
+                expected_lipsync = entry == "video_translate_basic.py"
+                self.assertIs(kwargs.get("lipsync"), expected_lipsync)
                 self.assertIs(kwargs.get("lipsync_clear_cache"), False)
                 self.assertIs(kwargs.get("lipsync_reanalyze"), False)
                 self.assertNotIn("lipsync_full_rerun", kwargs)
                 self.assertNotIn("lipsync_full_res", kwargs)
 
-    def test_replace_sub_forwarded_true_by_default(self):
-        """--replace-sub 默认开：三入口透传 replace_sub=True。"""
+    def test_replace_sub_forwarded_false_by_default(self):
+        """--replace-sub 默认关：三入口透传 replace_sub=False（2026-12-04 拍板）。"""
         for entry in TestHelpSurface.ENTRYPOINTS:
             with self.subTest(entry=entry):
                 kwargs = self._invoke(entry, [])
-                self.assertIs(kwargs.get("replace_sub"), True)
+                self.assertIs(kwargs.get("replace_sub"), False)
 
     def test_replace_sub_forwarded_false(self):
         """--no-replace-sub：三入口透传 replace_sub=False。"""
@@ -324,6 +361,16 @@ class TestFlagPassthrough(unittest.TestCase):
             with self.subTest(entry=entry):
                 kwargs = self._invoke(entry, ["--no-replace-sub"])
                 self.assertIs(kwargs.get("replace_sub"), False)
+
+    def test_basic_no_lipsync_forwarded_false(self):
+        """basic --no-lipsync：透传 lipsync=False（默认开的退出路径）。"""
+        kwargs = self._invoke("video_translate_basic.py", ["--no-lipsync"])
+        self.assertIs(kwargs.get("lipsync"), False)
+
+    def test_basic_replace_sub_forwarded_true_explicit(self):
+        """basic 显式 --replace-sub：透传 True（默认关的开启路径）。"""
+        kwargs = self._invoke("video_translate_basic.py", ["--replace-sub"])
+        self.assertIs(kwargs.get("replace_sub"), True)
 
     def test_reanalyze_only_keeps_clear_cache_false(self):
         """只带 --lipsync-reanalyze：重分析为真、清缓存不被串成真。"""

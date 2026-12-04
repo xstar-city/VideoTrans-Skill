@@ -5,7 +5,7 @@
   压缩视频上传形态下（-v / --lipsync / --replace-sub 任一开启），Step 2 会构建
   upload_as_map {上传路径: 视频原名} 并透传 --upload-as。-e 分支只上传 mp3，
   映射随之把 -e 校验名错映射成视频原名（.mp4）——.mp4 不在服务端可见性白名单
-  内，-e 校验结构性失败。basic 入口默认 --replace-sub 开启即落此形态。
+  内，-e 校验结构性失败。缺陷发生时（2026-12-04 拍板翻转前）basic 入口默认 --replace-sub 开启即落此形态；拍板后三入口 --replace-sub 均默认关，压缩上传形态仅在显式开启 --replace-sub 或开启 --lipsync/-v 时出现。
 
 修复：--upload-as 构建条件改为 upload_compressed_video and not edit_rerun
 （-e 跳过上传，映射无意义），非 -e 路径的映射行为保持不变。
@@ -17,7 +17,7 @@
 - 非 -e + replace_sub=True（离线打桩压缩）：audio_argv 仍含 --upload-as，
   映射目标为视频原名，证明修复只作用于 -e。
 - basic 入口显式透传 replace_sub：kwargs 中必带该键（不依赖
-  process_video_pipeline 签名默认值），默认 True、--no-replace-sub 为 False。
+  process_video_pipeline 签名默认值），默认 False（2026-12-04 拍板翻转）、--replace-sub 为 True。
 
 跑法：
     cd 对外客户端 && PYTHONIOENCODING=utf-8 \
@@ -160,9 +160,15 @@ class TestBasicEntryReplaceSubExplicit(unittest.TestCase):
         self.assertEqual(len(calls), 1, "basic 应恰好调用一次 process_video_pipeline")
         return calls[-1]
 
-    def test_replace_sub_forwarded_explicitly_true(self):
-        """默认：kwargs 含 replace_sub 且为 True（--replace-sub 默认开）。"""
+    def test_replace_sub_forwarded_explicitly_false_by_default(self):
+        """默认：kwargs 含 replace_sub 且为 False（basic --replace-sub 默认关）。"""
         kwargs = self._invoke([])
+        self.assertIn("replace_sub", kwargs)
+        self.assertIs(kwargs["replace_sub"], False)
+
+    def test_replace_sub_forwarded_true_explicit(self):
+        """--replace-sub 显式开启：kwargs 含 replace_sub 且为 True。"""
+        kwargs = self._invoke(["--replace-sub"])
         self.assertIn("replace_sub", kwargs)
         self.assertIs(kwargs["replace_sub"], True)
 
