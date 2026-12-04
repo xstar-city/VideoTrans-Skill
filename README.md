@@ -334,7 +334,7 @@ python video_translate_basic.py "1.mp4" -t en
 - 非语言人声/唱歌检测：关闭（单人场景默认不需要）
 - 视觉 diarization：不提供（单人视频无需视觉辅助说话人切分）
 - 口型对齐：默认开启（`--no-lipsync` 关闭；默认压缩上传 480p 视频供口型归属分析）
-- 替换烧录字幕：默认关闭（`--replace-sub` 开启；开启后压缩档升为 720p 并做字幕分析+客户端贴字）
+- 替换烧录字幕：默认关闭（`-r` / `--replace-sub` 开启；单开压缩档 720p/源帧率（字幕坐标契约），与口型/视觉同开为 720p/25fps 共用一份压缩件）
 
 其余参数（翻译模式 `tts_aware`、翻译模型列表、降噪级别等）与高级模式一致，也可通过命令行覆盖。支持 `-n` / `--new-task`（强制重跑）和 `--stop-after-translation`（翻译后暂停检查）。
 
@@ -362,7 +362,7 @@ python video_translate.py "1.mp4" -t en
 | `--extract-residual-noise` / `--no-extract-residual-noise` | 提取 ASR 未识别区间的背景噪音片段（写字、摩擦、开门等），在最终混音时叠加到背景音轨道。需要启用人声分离。默认开启；传 `--no-extract-residual-noise` 关闭。 | 启用 |
 | `--asr-mode` | ASR 模式：`basic` / `precise`。`precise` 会执行二次说话人切分，生成校准日志（详见[二次说话人切分校准日志说明](二次说话人切分校准日志说明.md)） | `precise` |
 | `-v` / `--enable-visual-diarization` / `--no-enable-visual-diarization` | 是否启用视觉辅助说话人切分（视觉 diarization）。默认关闭，关闭时本地抽 mp3 上传服务端（带宽友好）；开启时本地压缩视频后上传（`--replace-sub` 开启时 720p/25fps，默认 480p/25fps），由服务端结合人脸跟踪/嘴部运动等视觉信号辅助说话人切分。 | 关闭 |
-| `--replace-sub` / `--no-replace-sub` | 替换原视频烧录字幕：翻译前压缩上传做字幕分析拿源 SRT，翻译后擦除原字幕+客户端贴字，另出 `_sub` 成片（详见[输出文件结构说明](输出文件结构说明.md)）。单开压缩档 720p/源帧率（字幕坐标契约，不改帧率帧数）；与 `-v`/`--lipsync` 同开为 720p/25fps，共用一份压缩件。 | 关闭 |
+| `-r` / `--replace-sub` / `--no-replace-sub` | 替换原视频烧录字幕：翻译前压缩上传做字幕分析拿源 SRT，翻译后擦除原字幕+客户端贴字，另出 `_sub` 成片（详见[输出文件结构说明](输出文件结构说明.md)）。单开压缩档 720p/源帧率（字幕坐标契约，不改帧率帧数）；与 `-v`/`--lipsync` 同开为 720p/25fps，共用一份压缩件。 | 关闭 |
 | `--translation-models` | 翻译模型（逗号分隔）。各模型翻译质量对比见 [大语言模型翻译测评报告](resourses/2026年最新大语言模型翻译测评报告：中文_英语到印地语.md) | 自动选择 |
 | `--extra-translation-guideline` | 额外翻译指南文件路径 | 无 |
 | `--review-models` | 审查模型列表（逗号分隔），仅通用模型有效（专用模型自动过滤）；同一模型可重复 = 多次采样。缺省不传则服务端沿用翻译模型链的通用段做审查。 | 翻译模型链通用段 |

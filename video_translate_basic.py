@@ -85,7 +85,7 @@ def main():
                         '仅 --burn-logo 开启时生效，详见 品牌水印logo说明.md。')
     p.add_argument("--translation-models", default=",".join(DEFAULT_MODELS), help="翻译模型列表，以逗号分隔，按顺序依次尝试。同一模型可重复出现，重复=失败后用该模型再采样一次。默认使用与完整版相同的模型列表。")
     p.add_argument("--extra-translation-guideline", default=None, help="额外翻译指南文本文件路径")
-    p.add_argument('--replace-sub', action=argparse.BooleanOptionalAction,
+    p.add_argument('--replace-sub', '-r', action=argparse.BooleanOptionalAction,
                    default=False,
                    help='替换原视频烧录字幕（默认关；--replace-sub 开启）：'
                         '翻译前压缩上传做字幕分析拿源 SRT，翻译后擦除+客户端贴字')

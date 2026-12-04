@@ -347,7 +347,7 @@ def main():
                         '避让选角、60s 循环与弹出动画规格不变；文件缺失直接报错。'
                         '仅 --burn-logo 开启时生效，详见 品牌水印logo说明.md。')
 
-    p.add_argument('--replace-sub', action=argparse.BooleanOptionalAction,
+    p.add_argument('--replace-sub', '-r', action=argparse.BooleanOptionalAction,
                    default=False,
                    help='替换原视频烧录字幕（默认关；--replace-sub 开启）：'
                         '翻译前压缩上传做字幕分析拿源 SRT，翻译后擦除+客户端贴字')

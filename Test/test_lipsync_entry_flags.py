@@ -23,9 +23,9 @@
   --lipsync-reanalyze / --lipsync-clear-cache 进入 _run_lipsync_stage 的 kwargs。
 - 上传路径面：_need_compressed_upload 真值表——-v / --lipsync /
   --replace-sub 任一开启即压缩上传。
-- 字幕替换开关面：三管线入口暴露 --replace-sub / --no-replace-sub
+- 字幕替换开关面：三管线入口暴露 -r / --replace-sub / --no-replace-sub
   （BooleanOptionalAction，三入口默认关——2026-12-04 拍板：字幕替换全入口默认不做），说明逐字一致，并原样透传
-  replace_sub（带 / 不带 --no-replace-sub 两情形）。
+  replace_sub（带 / 不带 --no-replace-sub 两情形，-r 短参开启情形）。
 - 云端 runner 对称面：口型专用 runner（内部工具/cloud_lipsync_runner.py）
   不进翻译主流程，不新增 --replace-sub、不向 _run_lipsync_stage 传
   replace_sub（保持纯口型路径）。
@@ -224,6 +224,8 @@ class TestHelpSurface(unittest.TestCase):
                 self.assertIsInstance(action, argparse.BooleanOptionalAction)
                 self.assertIs(opts["--no-replace-sub"], action)
                 self.assertIs(action.default, False)
+                self.assertIn("-r", opts, f"{entry} 缺少 --replace-sub 短参 -r")
+                self.assertIs(opts["-r"], action)
 
     def test_replace_sub_help_identical(self):
         """完整版/批量 --replace-sub 的说明逐字相同、非空，且提字幕分析/贴字。"""
@@ -371,6 +373,13 @@ class TestFlagPassthrough(unittest.TestCase):
         """basic 显式 --replace-sub：透传 True（默认关的开启路径）。"""
         kwargs = self._invoke("video_translate_basic.py", ["--replace-sub"])
         self.assertIs(kwargs.get("replace_sub"), True)
+
+    def test_short_r_forwarded_true(self):
+        """-r 短参：三入口透传 replace_sub=True（默认关的开启路径）。"""
+        for entry in TestHelpSurface.ENTRYPOINTS:
+            with self.subTest(entry=entry):
+                kwargs = self._invoke(entry, ["-r"])
+                self.assertIs(kwargs.get("replace_sub"), True)
 
     def test_reanalyze_only_keeps_clear_cache_false(self):
         """只带 --lipsync-reanalyze：重分析为真、清缓存不被串成真。"""
