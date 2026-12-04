@@ -17,6 +17,7 @@
     client.download(task_id, "output/final.wav", "final.wav")
 """
 
+import atexit
 import os
 import time
 from pathlib import Path
@@ -95,6 +96,9 @@ def resolve_via_scheduler(scheduler: str, port: int = 8000, timeout: float = 15.
         ConnectionError: 调度器连续多次不可达
         RuntimeError: 暂无在线节点 / 旧版调度器全忙（无排队票据）等分配错误
         KeyboardInterrupt: 排队等待中被 Ctrl+C 打断（打印提示后原样上抛）
+
+    副作用: 分配成功后注册 atexit 钩子，进程结束时向调度器 POST /release
+            释放任务占用（P12）；强杀场景由调度器兜底排水承接。
     """
     scheduler_url = normalize_server_url(scheduler, port=port)
     if token is None:
@@ -133,6 +137,20 @@ def resolve_via_scheduler(scheduler: str, port: int = 8000, timeout: float = 15.
             if resp.status_code == 200:
                 worker_url = resp.json()["server_url"]
                 print(f"已通过调度器 {scheduler_url} 分配空闲服务端: {worker_url}")
+
+                # P12 任务生命周期：进程结束（含异常退出）= 任务全部阶段结束，
+                # 通知调度器释放占用，节点恢复空闲关机判定；调度器另有兜底排水
+                # 防进程被强杀（atexit 不执行）时节点永占。尽力而为，失败不阻断退出。
+                def _release_at_exit() -> None:
+                    try:
+                        release_headers = {"X-Scheduler-Token": token} if token else {}
+                        requests.post(f"{scheduler_url}/release",
+                                      json={"url": worker_url},
+                                      headers=release_headers, timeout=5)
+                    except Exception:
+                        pass
+
+                atexit.register(_release_at_exit)
                 return worker_url
 
             # 503 等：从 detail 中区分排队（queued=true，持票继续等）与硬错误
