@@ -3072,7 +3072,7 @@ def main():
                         '需要启用人声分离。默认开启；传 --no-extract-residual-noise 关闭。')
     
     p.add_argument('--asr-mode', choices=['basic', 'precise'], default='precise', help='ASR 说话人切分模式: basic=ASR 自带说话人切分, precise=二次精细说话人切分（默认）')
-    p.add_argument('--enable-visual-diarization', '-v', action=argparse.BooleanOptionalAction, default=False,
+    p.add_argument('--enable-visual-diarization', '-vd', action=argparse.BooleanOptionalAction, default=False,
                    help='是否启用视觉辅助说话人切分（视觉 diarization）。默认关闭。'
                         '默认（--no-replace-sub 且不开 --lipsync）本地抽 mp3 上传服务端（带宽友好）；'
                         '开启时压缩视频后上传（--replace-sub 开启时 720p/25fps，'

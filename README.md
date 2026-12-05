@@ -361,7 +361,7 @@ python video_translate.py "1.mp4" -t en
 | `--denoise` | 降噪级别：`none` / `normal` / `aggressive` | `aggressive` |
 | `--extract-residual-noise` / `--no-extract-residual-noise` | 提取 ASR 未识别区间的背景噪音片段（写字、摩擦、开门等），在最终混音时叠加到背景音轨道。需要启用人声分离。默认开启；传 `--no-extract-residual-noise` 关闭。 | 启用 |
 | `--asr-mode` | ASR 模式：`basic` / `precise`。`precise` 会执行二次说话人切分，生成校准日志（详见[二次说话人切分校准日志说明](二次说话人切分校准日志说明.md)） | `precise` |
-| `-v` / `--enable-visual-diarization` / `--no-enable-visual-diarization` | 是否启用视觉辅助说话人切分（视觉 diarization）。默认关闭，关闭时本地抽 mp3 上传服务端（带宽友好）；开启时本地压缩视频后上传（`--replace-sub` 开启时 720p/25fps，默认 480p/25fps），由服务端结合人脸跟踪/嘴部运动等视觉信号辅助说话人切分。 | 关闭 |
+| `-vd` / `--enable-visual-diarization` / `--no-enable-visual-diarization` | 是否启用视觉辅助说话人切分（视觉 diarization）。默认关闭，关闭时本地抽 mp3 上传服务端（带宽友好）；开启时本地压缩视频后上传（`--replace-sub` 开启时 720p/25fps，默认 480p/25fps），由服务端结合人脸跟踪/嘴部运动等视觉信号辅助说话人切分。 | 关闭 |
 | `-r` / `--replace-sub` / `--no-replace-sub` | 替换原视频烧录字幕：翻译前压缩上传做字幕分析拿源 SRT，翻译后擦除原字幕+客户端贴字，另出 `_sub` 成片（详见[输出文件结构说明](输出文件结构说明.md)）。单开压缩档 720p/源帧率（字幕坐标契约，不改帧率帧数）；与 `-v`/`--lipsync` 同开为 720p/25fps，共用一份压缩件。 | 关闭 |
 | `--translation-models` | 翻译模型（逗号分隔）。各模型翻译质量对比见 [大语言模型翻译测评报告](resourses/2026年最新大语言模型翻译测评报告：中文_英语到印地语.md) | 自动选择 |
 | `--extra-translation-guideline` | 额外翻译指南文件路径 | 无 |
