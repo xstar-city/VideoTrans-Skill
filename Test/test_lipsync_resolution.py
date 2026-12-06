@@ -67,7 +67,8 @@ class TestCutHdSlice(unittest.TestCase):
     def _capture(self, scale_wh):
         calls = []
         with mock.patch.object(lsu, "_run_ffmpeg",
-                               lambda args: calls.append(list(args))):
+                               lambda args: calls.append(list(args))), \
+             mock.patch.object(lsu, "count_video_frames", lambda p: 92):
             lsu.cut_hd_slice(self.dir / "orig.mp4", 1.5, 92,
                              self.dir / "dst.mp4", scale_wh=scale_wh)
         return calls[-1]
@@ -140,6 +141,9 @@ class TestAssembleResolution(unittest.TestCase):
         def fake_ffmpeg(args):
             ff_calls.append(list(args))
             Path(args[-1]).write_bytes(b"x")  # 伪产物，供原子替换
+            if "-filter_complex_script" in args:  # 滤镜串在装配后即删，趁在抓取
+                filter_script = Path(args[args.index("-filter_complex_script") + 1])
+                ff_calls[-1].append("__script__" + filter_script.read_text(encoding="utf-8"))
 
         def fake_validate(path, n, w, h, dur):
             val_calls.append((n, w, h, dur))
@@ -159,6 +163,9 @@ class TestAssembleResolution(unittest.TestCase):
     @staticmethod
     def _filter(ff_calls):
         args = ff_calls[-1]
+        for a in args:
+            if isinstance(a, str) and a.startswith("__script__"):
+                return a[len("__script__"):]
         return args[args.index("-filter_complex") + 1]
 
     def test_scaled_with_logo(self):

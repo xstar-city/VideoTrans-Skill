@@ -715,6 +715,10 @@ def assemble_lipsync_video(
         vcodec_args = ['-c:v', 'libx264', '-preset', 'medium', '-crf', '18']
 
     tmp_path = out_path.with_name(out_path.stem + _ASSEMBLING_SUFFIX + out_path.suffix)
+    # 滤镜串走 -filter_complex_script 临时文件：长视频 span 多（上百段）时
+    # 滤镜串远超 Windows CreateProcess 32760 字符命令行上限（WinError 206）
+    filter_script = tmp_path.with_name(tmp_path.stem + '_filter.txt')
+    filter_script.write_text(filter_complex, encoding='utf-8')
     cmd = [
         'ffmpeg', '-y',
         '-i', str(original_video),
@@ -724,7 +728,7 @@ def assemble_lipsync_video(
         cmd += ['-loop', '1', '-t', f"{duration + 2:.3f}", '-i', str(logo_png)]
     cmd += [
         '-i', str(final_audio),
-        '-filter_complex', filter_complex,
+        '-filter_complex_script', str(filter_script),
         '-map', video_map,
         '-map', f'{audio_index}:a:0',
         *vcodec_args,
@@ -740,6 +744,11 @@ def assemble_lipsync_video(
                                      duration)
     except RuntimeError as exc:
         reason = str(exc)
+    finally:
+        try:
+            filter_script.unlink()
+        except OSError:
+            pass
     if reason is not None:
         try:
             tmp_path.unlink()
