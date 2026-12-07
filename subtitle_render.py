@@ -1336,9 +1336,11 @@ def assemble_splice_subtitled(
                     # lipsync 链不认 'auto'：与 assemble_lipsync_video 同款
                     # 在链外解析（统计选角）
                     corner = lsu.detect_corner(original_video)
+                logo_h = lsu.resolve_logo_height(
+                    logo_png, out_w, out_h, logo_height_ratio, 24)
                 parts.append(f"[{cur}]format=yuv420p[vpre]")
                 parts.append(lsu.build_assembly_logo_chain(
-                    max(24, round(out_h * logo_height_ratio)), corner,
+                    logo_h, corner,
                     out_w, out_h, logo_hold, logo_fade, logo_rest,
                     logo_pop, main_label='vpre', logo_index=logo_index))
             else:

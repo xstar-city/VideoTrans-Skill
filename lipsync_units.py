@@ -38,7 +38,7 @@ import subprocess
 from datetime import datetime
 from pathlib import Path
 
-from Common.video_utils.logo_overlay import detect_corner, get_video_corner_xy
+from Common.video_utils.logo_overlay import detect_corner, get_video_corner_xy, resolve_logo_height
 from Common.video_utils.probe import detect_gpu_available, get_video_duration
 
 # ── 常量 ────────────────────────────────────────────────────
@@ -696,7 +696,7 @@ def assemble_lipsync_video(
     logo_index = 1 + n_clips
     audio_index = logo_index + (1 if logo_png else 0)
     if logo_png is not None:
-        logo_h = max(24, round(out_h * logo_height_ratio))
+        logo_h = resolve_logo_height(logo_png, out_w, out_h, logo_height_ratio, 24)
         corner = logo_corner
         if corner == 'auto':
             corner = detect_corner(original_video)

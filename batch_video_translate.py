@@ -336,7 +336,7 @@ def main():
                         '默认开启；传 --no-burn-logo 关闭。'
                         '打标会对视频流重编码（有 GPU 时走 NVENC 硬件加速），合成耗时会相应增加。')
     p.add_argument('--burn-logo-corner', choices=['auto', 'tr', 'br', 'bl', 'tl'], default='auto',
-                   help='水印角：auto=抽帧检测四角占用自动避让（默认，对角优先：无占用选 br，'
+                   help='水印角：auto=抽帧检测四角占用自动避让（默认，对角优先：无占用选 tr，'
                         '有占用优先选占用角的对角，原视频自带台标时不叠上去）；'
                         'tr/bl/br/tl=手动指定。仅 --burn-logo 开启时生效。')
     p.add_argument('--burn-logo-static', action='store_true',

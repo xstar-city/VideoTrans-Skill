@@ -276,14 +276,14 @@ class TestExtractCornerJson(unittest.TestCase):
 class TestPickCornerFromScores(unittest.TestCase):
     """pick_corner_from_scores 纯函数四分支（阈值 0.012）。"""
 
-    def test_no_occupied_returns_br(self):
-        """无占用（全低于阈值）→ br 品牌默认位。"""
+    def test_no_occupied_returns_tr(self):
+        """无占用（全低于阈值）→ tr 品牌默认位（2026-12-08 拍板）。"""
         self.assertEqual(
             pick_corner_from_scores({"tr": 0.0068, "bl": 0.0047, "br": 0.0002, "tl": 0.0085}),
-            "br")
+            "tr")
         self.assertEqual(
             pick_corner_from_scores({"tr": 0.0, "bl": 0.0, "br": 0.0, "tl": 0.0}),
-            "br")
+            "tr")
 
     def test_tl_occupied_returns_diagonal_br(self):
         """tl 占用 → 对角 br。"""
@@ -298,13 +298,13 @@ class TestPickCornerFromScores(unittest.TestCase):
             "bl")
 
     def test_diagonal_both_occupied_falls_to_priority(self):
-        """tl 与 br 对角全占 → 优先级 [br, bl, tr, tl] 首个空角 bl。"""
+        """tl 与 br 对角全占 → 优先级 [tr, br, bl, tl] 首个空角 tr（2026-12-08 拍板）。"""
         self.assertEqual(
             pick_corner_from_scores({"tr": 0.0068, "bl": 0.0047, "br": 0.03, "tl": 0.02}),
-            "bl")
+            "tr")
 
     def test_all_occupied_returns_least_occupied(self):
-        """四角全占 → 回退占用最低角（最空角），不再回退 br。"""
+        """四角全占 → 回退占用最低角（最空角），不落默认位。"""
         self.assertEqual(
             pick_corner_from_scores({"tr": 0.0474, "tl": 0.0763, "bl": 0.2445, "br": 0.3367}),
             "tr")

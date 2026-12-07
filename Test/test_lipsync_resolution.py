@@ -11,6 +11,7 @@ scale_wh 注入；build_concat_filter 仅 base 片链缩放；assemble_lipsync_v
 """
 from __future__ import annotations
 
+import struct
 import sys
 import tempfile
 import unittest
@@ -179,6 +180,17 @@ class TestAssembleResolution(unittest.TestCase):
         self.assertIn("scale=-2:59", flt)  # logo_h = round(1080*0.055)
         self.assertIn(lsu.get_video_corner_xy("br", 1920, 1080), flt)
         self.assertEqual(val_calls[-1], (25, 1920, 1080, 10.0))
+
+    def test_portrait_logo_capped_to_quarter_width(self):
+        """竖屏 720×1280：宽度上限生效——logo 高 70px 折算宽超 180 → 封顶到高 35px（品牌图 6156×1204）。"""
+        logo = self.dir / "logo.png"
+        logo.write_bytes(
+            b"\x89PNG\r\n\x1a\n" + struct.pack(">I", 13) + b"IHDR"
+            + struct.pack(">II", 6156, 1204) + b"\x08\x06\x00\x00\x00")
+        reason, ff_calls, val_calls = self._run((720, 1280), None, logo)
+        self.assertIsNone(reason)
+        flt = self._filter(ff_calls)
+        self.assertIn("scale=-2:35", flt)  # cap_h = int(720*0.25*1204/6156) = 35
 
     def test_no_scale_when_equal(self):
         reason, ff_calls, val_calls = self._run((1280, 720), (1280, 720))

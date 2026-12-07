@@ -6,7 +6,7 @@
 logo_png 分支），本工具不改动那条管线，只用于给成品视频补打/重打水印。
 
 --corner auto（默认）先视觉模型看抽帧选最空角（logo_vision_select，未配置
-网关或视觉失败自动回退统计），统计口径：无占用选 br（品牌默认位）、占用角
+网关或视觉失败自动回退统计），统计口径：无占用选 tr（品牌默认位，2026-12-08 拍板）、占用角
 对角优先、四角全占回退最空角。检测、位置与滤镜链逻辑抽在 Common.video_utils.logo_overlay 共享
 模块（2026-11-14 品牌水印统一升级：mux 管线与本工具同一实现），本文件只保留
 CLI 编排。默认循环节奏：每周期起点弹出 0.4s → 常亮 60s → 淡出 1s →
@@ -18,7 +18,7 @@ CLI 编排。默认循环节奏：每周期起点弹出 0.4s → 常亮 60s → 
     python Tools/burn_logo.py "1.mp4" --dry-run              # 只看检测结果与命令
 
 依赖：videotrans conda 环境（Common 已随环境安装，import 与 cwd 无关；
-numpy/PIL 仅检测需要，缺失时回退 br）；ffmpeg/ffprobe 在 PATH。
+numpy/PIL 仅检测需要，缺失时回退 tr）；ffmpeg/ffprobe 在 PATH。
 """
 from __future__ import annotations
 
@@ -33,6 +33,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from Common.video_utils.logo_overlay import (
     build_logo_filter_chain,
     detect_corner,
+    resolve_logo_height,
     resolve_out_path,
 )
 from Common.video_utils.probe import (
@@ -93,7 +94,8 @@ def process_video(video: Path, args: argparse.Namespace, logo_path: Path, use_gp
         corner = args.corner
         print(f"  分辨率 {video_w}x{video_h}，时长 {duration:.3f}s，指定水印角: {corner}")
 
-    logo_h = max(args.min_size, round(video_h * args.height_ratio))
+    logo_h = resolve_logo_height(logo_path, video_w, video_h,
+                                 args.height_ratio, args.min_size)
     filter_complex = build_logo_filter_chain(logo_h, corner, video_w, video_h,
                                              args.hold, args.fade, args.rest,
                                              args.pop, args.pop_dur)
@@ -150,7 +152,7 @@ def _build_parser() -> argparse.ArgumentParser:
                         help="待打标视频文件（支持多个，逐个处理，单个失败警告后继续）")
     parser.add_argument("--corner", choices=["auto", "tr", "br", "bl", "tl"], default="auto",
                         help="水印角：auto=视觉模型看抽帧选最空角（默认，未配置网关或失败"
-                             "回退统计；统计口径无占用选 br 品牌默认位）；"
+                             "回退统计；统计口径无占用选 tr 品牌默认位）；"
                              "tr/bl/br/tl=手动指定（tr=右上，bl=左下，br=右下，tl=左上）")
     parser.add_argument("--hold", type=float, default=60.0,
                         help="每个循环周期内 logo 常亮时长（秒），默认 60；取超大值（如 9999）即整片常亮")
@@ -166,7 +168,8 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--logo", type=Path, default=BRAND_LOGO_PATH,
                         help="水印 PNG 路径，默认用品牌默认资产 videotrans_logo_white_shadow.png")
     parser.add_argument("--height-ratio", type=float, default=0.055,
-                        help="logo 高度 = 视频高度 × 此比例（默认 0.055，即 5.5%%，与翻译管线一致）")
+                        help="logo 高度 = 视频高度 × 此比例（默认 0.055，即 5.5%%，与翻译管线一致；"
+                             "折算宽度超视频宽 25%% 时等比缩小封顶）")
     parser.add_argument("--min-size", type=int, default=24,
                         help="logo 最小高度（像素），默认 24")
     parser.add_argument("--suffix", default="_logo",
