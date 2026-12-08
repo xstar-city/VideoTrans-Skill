@@ -60,7 +60,7 @@ PLAN_META_FILENAME = 'lipsync-plan.meta.json'
 # v5：分析口径变更（声纹最近者归属：裁决=全部有样本身份纯 argmax、差距线与
 #     样本自检废止、直接归属删优势线，plan_version 4）。
 # v6：分析口径变更（说话判定音源统一分离人声轨 + 说话人脸证据口径记入计划
-#     `analysis.asd`；证据一份制，口型宪法原则 19）。
+#     `analysis.asd`；证据一份制，口型宪法原则 19，plan_version 5）。
 LIPSYNC_ANALYZER_VERSION = 6
 
 # 口型服务工作帧率（交付统一 25fps）
@@ -179,7 +179,7 @@ def load_plan(plan_file: Path) -> tuple[dict | None, str | None]:
         return None, f"plan 文件不可读（{exc}）"
     if not isinstance(plan, dict):
         return None, "plan 结构异常（非对象）"
-    if plan.get('plan_version') != 4:
+    if plan.get('plan_version') != 5:
         return None, f"plan_version 不受支持: {plan.get('plan_version')!r}"
     if not isinstance(plan.get('spans'), list):
         return None, "plan 缺少 spans 数组"
