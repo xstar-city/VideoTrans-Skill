@@ -44,7 +44,7 @@ import video_translate as vt
 _OK = {"status": "done", "return_code": 0}
 
 LOCAL_PLAN = {
-    "plan_version": 1,
+    "plan_version": 3,
     "payload_fingerprint": "fp-local",
     "analysis": {"n_total_frames": 50},
     "spans": [
@@ -53,7 +53,7 @@ LOCAL_PLAN = {
 }
 
 NEW_PLAN = {
-    "plan_version": 1,
+    "plan_version": 3,
     "payload_fingerprint": "fp-remote-new",
     "analysis": {"n_total_frames": 100},
     "spans": [
@@ -111,7 +111,7 @@ class TestPlanStalenessReason(unittest.TestCase):
     """plan_staleness_reason：判据顺序与文案。"""
 
     def _plan(self):
-        return {"plan_version": 1, "payload_fingerprint": "fp",
+        return {"plan_version": 3, "payload_fingerprint": "fp",
                 "analysis": {"n_total_frames": 50}, "spans": [{"index": 0}]}
 
     def _meta(self, **overrides):
@@ -396,7 +396,7 @@ class TestStageNoDrivingSpans(unittest.TestCase):
         def fake_prepare(client, task_id, dest_dir, video_path, segments_dir,
                          use_gpu, *, force_reanalyze=False):
             force_calls.append(force_reanalyze)
-            return ({"plan_version": 1, "payload_fingerprint": "fp",
+            return ({"plan_version": 3, "payload_fingerprint": "fp",
                      "analysis": {"n_total_frames": 1}, "spans": []}, [])
 
         out = io.StringIO()
