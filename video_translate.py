@@ -392,13 +392,42 @@ def _lipsync_cleanup_server_span(client, task_id: str, dest_dir: str,
         print(f"  [警告] 服务端临时文件删除失败: {e}")
 
 
+def _lipsync_upload_tts_files(client, task_id: str, dest_dir: str,
+                              lang_dir_name: str,
+                              tts_files: list[Path]) -> None:
+    """幂等补传 TTS 分句到服务端语言目录（同内容覆盖保在场）。
+
+    generate / generate_container 都从任务 workspace 的
+    `segments/<语言>/<stem>.mp3` 取 TTS 分句，重跑形态下这些文件可能已被
+    服务端 workspace 生命周期清掉（2026-12-09 E2E 实锤），故生成前逐个补传。
+    本地缺失的句跳过上传不报错——「缺句显式报错」由服务端兜底（错误信息
+    含缺失句的完整远端路径，客户端无需重复判）。列表按路径去重（容器形态
+    相邻 span 常共用同一句，重复上传无意义）。
+    """
+    seen: set[str] = set()
+    for tts in tts_files:
+        key = str(tts)
+        if key in seen:
+            continue
+        seen.add(key)
+        if not tts.exists():
+            continue
+        client.upload(tts, task_id=task_id,
+                      dest_path=f"{dest_dir}/segments/{lang_dir_name}/{tts.name}")
+
+
 def _lipsync_generate_span(client, task_id: str, dest_dir: str, span: dict,
                            lang_dir_name: str, hd_slice: Path, clip_path: Path,
-                           *, keep_server_files: bool) -> None:
-    """单次 span 生成：上传 HD 片段 → 远程 generate → 下载片段与报告 → 瘦身。
+                           tts_files: list[Path], *,
+                           keep_server_files: bool) -> None:
+    """单次 span 生成：上传 HD 片段 + TTS 分句 → 远程 generate → 下载片段
+    与报告 → 瘦身。
 
-    服务端取该语言 TTS 分句（音频零上传；分轨按句传递）；出口帧数复核是
-    口型服务段级帧账的客户端侧保险。
+    TTS 分句幂等补传保在场（音频零上传的旧假设 2026-12-09 退役）：服务端
+    语言目录音频在重跑形态下可能已被清，generate 从 workspace 自取会缺句
+    报错，故逐个上传该 span 的本地 TTS 分句（同内容覆盖）。本地缺失的句
+    跳过上传不报错，由服务端「缺句显式报错」兜底。出口帧数复核是口型服务
+    段级帧账的客户端侧保险。
     """
     idx = span["index"]
     remote_hd = _lipsync_remote_rel(dest_dir, lsu.LIPSYNC_DIRNAME, hd_slice.name)
@@ -408,6 +437,8 @@ def _lipsync_generate_span(client, task_id: str, dest_dir: str, span: dict,
                                       clip_path.name)
 
     client.upload(hd_slice, task_id=task_id, dest_path=remote_hd)
+    _lipsync_upload_tts_files(
+        client, task_id, dest_dir, lang_dir_name, tts_files)
     print(f"  远程生成口型片段 span{idx:02d}（GPU 串行）...")
     _run_remote_script(
         client, "lipsync_stage.py",
@@ -472,13 +503,13 @@ def _lipsync_process_language(client, task_id: str, dest_dir: str,
         idx = span["index"]
         hd_slice = lsu.hd_slice_path(segments_dir, video_path.stem, idx)
         clip = lsu.span_clip_path(segments_dir, lang_dir_name, out_video.stem, idx)
+        tts_files = [lang_segments / f"{s}.mp3" for s in span["stems"]]
 
         # 片段级幂等：片段新于其 HD 切片与该 span 全部 TTS
         # 分句、且实际帧数与 plan 声明一致且分辨率 == 交付分辨率
         # （防半截/损坏/异分辨率缓存被 mtime 误判）即跳过；
         # 缺失/过期/帧数或分辨率不符 → 重做
         if clip.exists() and hd_slice.exists():
-            tts_files = [lang_segments / f"{s}.mp3" for s in span["stems"]]
             if tts_files and all(t.exists() for t in tts_files) and \
                     clip.stat().st_mtime > hd_slice.stat().st_mtime and \
                     clip.stat().st_mtime > max(t.stat().st_mtime for t in tts_files):
@@ -530,7 +561,7 @@ def _lipsync_process_language(client, task_id: str, dest_dir: str,
                     print(f"  [重试] span{idx:02d} 第 2 次尝试...")
                 _lipsync_generate_span(
                     client, task_id, dest_dir, span, lang_dir_name, hd_slice,
-                    clip, keep_server_files=keep_server_files)
+                    clip, tts_files, keep_server_files=keep_server_files)
                 gen += 1
                 covered.append((span, clip))
                 break
@@ -1255,6 +1286,10 @@ def _lipsync_process_language_union(
                     print(f"  [重试] 容器 {containers[idx].name} 第 2 次尝试...")
                 print(f"  远程生成口型版容器 {containers[idx].name}"
                       f"（{lang_dir_name}，GPU 串行）...")
+                # TTS 分句幂等补传保在场：服务端语言目录音频在重跑形态下
+                # 可能已被清，generate_container 从 workspace 自取会缺句报错
+                _lipsync_upload_tts_files(
+                    client, task_id, dest_dir, lang_dir_name, tts_files)
                 # clip_start_frame 传 0-based 分量起点（与 plan span.f0 同基）
                 _run_remote_script(
                     client, "lipsync_stage.py",
