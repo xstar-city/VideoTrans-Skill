@@ -326,13 +326,15 @@ def _track_ms_window(track: dict, fps: float) -> tuple[int, int]:
 def _char_script(ch: str) -> str:
     """单码点归属脚本键：cjk/devanagari/thai/arabic/hebrew/regular。
 
-    regular 覆盖拉丁字母、数字、标点、空白等其它全部字符
-    （回退 Noto Sans Regular）——与服务端 core._char_script 同口径。
+    regular 覆盖拉丁字母、数字、西文标点、空白等其它全部字符
+    （CJK 标点与全角形式归 cjk，NotoSansSC 承载）
+    ——与服务端 core._char_script 同口径。
     """
     cp = ord(ch)
-    if (0x3040 <= cp <= 0x30FF or 0x3400 <= cp <= 0x4DBF
-            or 0x4E00 <= cp <= 0x9FFF or 0xAC00 <= cp <= 0xD7AF
-            or 0xF900 <= cp <= 0xFAFF):
+    if (0x3000 <= cp <= 0x303F or 0x3040 <= cp <= 0x30FF
+            or 0x3400 <= cp <= 0x4DBF or 0x4E00 <= cp <= 0x9FFF
+            or 0xAC00 <= cp <= 0xD7AF or 0xF900 <= cp <= 0xFAFF
+            or 0xFE30 <= cp <= 0xFE4F or 0xFF00 <= cp <= 0xFFEF):
         return 'cjk'
     if 0x0900 <= cp <= 0x097F:
         return 'devanagari'

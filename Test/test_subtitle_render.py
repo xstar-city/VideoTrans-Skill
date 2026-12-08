@@ -32,7 +32,7 @@ sys.path.insert(0, str(CLIENT_ROOT))
 import subtitle_render as sr
 
 # 字体包（字幕服务 fonts/，只读；缺目录时字体相关用例跳过）
-FONT_DIR = Path('D:/Code/VideoStudio/subtitle-removal-refs/MiniMax-Remover/fonts')
+FONT_DIR = Path('D:/Code/VideoStudio/05-字幕与语言/subtitle-removal-refs/MiniMax-Remover/fonts')
 HAVE_FONTS = FONT_DIR.is_dir() and (FONT_DIR / 'NotoSansSC-VF.ttf').is_file()
 
 # 分析分辨率 640x360（与测试视频同尺寸，scale=1）；轨迹 t-001 =
