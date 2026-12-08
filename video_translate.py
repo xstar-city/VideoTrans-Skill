@@ -9,7 +9,8 @@
       ├── Step 1: extract_audio_ffmpeg()         # 本地 ffmpeg
       │           # -v / --lipsync / --replace-sub 任一开启：compress_video_for_upload() 压缩上传
       ├── Step 1.5: 字幕预分析（--replace-sub 默认关）——压缩视频远程 analyze →
-      │           segments/subtitle/ 计划/源 SRT/风格元数据（失败不阻断翻译）
+      │           segments/subtitle/ 计划/源 SRT/风格元数据（显式 --replace-sub
+      │           失约即硬中断不降级；零检出仍降级）
       ├── Step 2: audio_translate.main()         # 直接调用（同进程，非 subprocess；
       │           经 resolve_server 解析服务端地址，云端调度器/--local 均在此解析）
       ├── Step 3: mux_audio_into_video()         # 本地 ffmpeg（视频画面不做任何伸缩）
@@ -50,6 +51,7 @@ from pathlib import Path
 from Common.asr_languages import ALL_ASR_LANGUAGE_CODES
 from Common.config import (
     ASR_DIRNAME,
+    CLIENT_VISIBLE_LOG_PREFIX,
     FINAL_AUDIO_FILENAME,
     FINAL_AUDIO_LUFS,
     TTS_AWARE_MIN_CANDIDATE_COUNT,
@@ -110,6 +112,41 @@ def _format_duration(seconds: float) -> str:
     hours, remainder = divmod(total_seconds, 3600)
     minutes, secs = divmod(remainder, 60)
     return f"{hours:02d}:{minutes:02d}:{secs:02d}"
+
+
+# ============================================================
+# 客户端致命错误（显式开关失约 = 中断，不降级）
+# ============================================================
+# 用户 2026-12-08 拍板：显式 --replace-sub 的字幕链前置失约（服务不可达 /
+# 分析失败 / 计划缺失或陈旧）必须硬中断整条管线，不得「警告并继续、翻译照
+# 常进行」——当晚本机测试字幕服务容器被停，管线静默降级跑完才被看出成片没
+# 换字幕。抛本异常后由入口统一走「>>> ERROR + 非零退出」，与 audio_translate
+# 的服务端错误码体系同一出口形态。零检出（视频本无烧录字幕）属内容事实，
+# 不在此列，仍降级。
+CLIENT_ERROR_CODES = {
+    'E_SUBTITLE': '字幕替换前置失约（服务不可达 / 分析失败 / 计划缺失或陈旧），已中断不降级',
+}
+
+
+class ClientFatalError(RuntimeError):
+    """客户端致命错误：携带错误代码，入口打印 `>>> ERROR: {code} | {msg}`
+    后以非零码退出（复用 audio_translate 的客户端可见错误码口径）。"""
+
+    def __init__(self, code: str, message: str = ""):
+        self.code = code
+        self.message = message or CLIENT_ERROR_CODES.get(code, '')
+        super().__init__(f"[{code}] {self.message}")
+
+
+def _raise_subtitle_contract_error(detail: str):
+    """显式 --replace-sub 字幕链前置失约 → 抛 ClientFatalError 中断管线。
+
+    detail 须带底层异常原文（如 `Errno 101` / `NameResolutionError` / 服务端
+    return_code），让用户一眼看出是哪个服务没起。
+    """
+    raise ClientFatalError(
+        'E_SUBTITLE',
+        f"显式 --replace-sub 的字幕链前置失败，已中断（不降级）：{detail}")
 
 
 def build_lipsync_output_path(out_video: Path) -> Path:
@@ -735,25 +772,30 @@ def _union_prepare(client, task_id: str, dest_dir: str, video_path: Path,
                    orig_dims: tuple[int, int] | None) -> dict | None:
     """双开并集：算分量 → 切容器 → 上传 → 容器级擦除 → 返回编排上下文。
 
-    字幕 plan 缺失/陈旧/零检出/帧域闸异常 → 告警返回 None（调用方退化
-    现行 span 精确路径）。擦除失败不退化——按设计稿 §4.5：生成输入回退
-    已上传原容器（字幕残留可见、入告警）。
+    字幕 plan 零检出 → 告警返回 None（调用方退化现行 span 精确路径）；
+    plan 缺失/不可读/陈旧、计划补传失败、并集容器上传失败 → 抛
+    ClientFatalError 硬中断（显式 --replace-sub 失约不降级，2026-12-08
+    拍板）。帧域闸异常 → 告警返回 None。容器级擦除失败不退化——按设计稿
+    §4.5：生成输入回退已上传原容器（字幕残留可见、入告警），维持降级。
     """
     sub_plan_file = subu.plan_path(segments_dir)
     sub_plan, plan_err = subu.load_subtitle_plan(sub_plan_file)
     if sub_plan is None:
-        print(f"[警告] 字幕计划不可用（{plan_err}），替换原字幕不生效，"
-              f"退化为纯口型路径")
-        return None
+        # 失约（计划缺失/不可读）→ 硬中断，不退化纯口型路径
+        _raise_subtitle_contract_error(
+            f"字幕计划不可用（{plan_err}），伪双开并集缺前置，"
+            f"替换原字幕无法执行")
     if not (sub_plan.get('segments') or []):
+        # 零检出 = 内容事实（视频本无烧录字幕），非失约，维持降级
         print("[提示] 字幕计划零检出（空 segments），退化为纯口型路径")
         return None
     # 预分析有效性：sidecar 口径/版本不符（Step 1.5 失败等）→ 不消费该计划
     stale = subu.plan_staleness_reason(
         sub_plan, subu.load_plan_meta(subu.plan_meta_path(segments_dir)), None)
     if stale is not None:
-        print(f"[警告] 字幕计划陈旧（{stale}），退化为纯口型路径")
-        return None
+        # 计划陈旧 = 前置失约（分析未按当前口径产出）→ 硬中断，不退化
+        _raise_subtitle_contract_error(
+            f"字幕计划陈旧（{stale}），替换原字幕无法执行")
     try:
         n_total = plan['analysis']['n_total_frames']
         components = subu.compute_union_components(sub_plan, spans, n_total)
@@ -823,15 +865,11 @@ def _union_prepare(client, task_id: str, dest_dir: str, video_path: Path,
     try:
         client.upload(sub_plan_file, task_id=task_id, dest_path=remote_plan)
     except Exception as e:
-        print(f"[警告] 字幕计划补传失败（{e}），退化为纯口型路径")
-        # 退化轮不做擦除：作废本地旧对账（上一轮全 done），防旧凭据 +
-        # 降级轮新成片锁死就绪闸（凭据自卫生，镜像容器上传退化分支）
-        try:
-            (segments_dir / subu.SUBTITLE_DIRNAME /
-             _SUBTITLE_ERASE_RESULT_FILENAME).unlink(missing_ok=True)
-        except OSError:
-            pass
-        return None
+        # 计划补传失败 = 字幕服务不可达/契约失约 → 硬中断（不退化纯口型，
+        # 显式 --replace-sub 失约不降级，2026-12-08 拍板）
+        _raise_subtitle_contract_error(
+            f"字幕计划补传失败（{e}）——字幕服务不可达，"
+            f"替换原字幕无法执行")
 
     # 含字幕段的容器才提交擦除（无字幕段的容器由调用方不提交，服务契约
     # 拒空清单）
@@ -849,7 +887,8 @@ def _union_prepare(client, task_id: str, dest_dir: str, video_path: Path,
     uploaded: dict[int, str] = {}
     erase_failed = False
     if erase_components:
-        # 上传失败重试一次（镜像 span 路径重试环）；两次仍失败才退化纯口型
+        # 上传失败重试一次（镜像 span 路径重试环）；两次仍失败 = 服务不可达
+        # /契约失约 → 硬中断（不退化纯口型）
         for attempt in (1, 2):
             try:
                 for comp in erase_components:
@@ -862,19 +901,15 @@ def _union_prepare(client, task_id: str, dest_dir: str, video_path: Path,
                 break
             except Exception as e:
                 if attempt == 2:
-                    print(f"[警告] 并集容器上传失败（{e}），退化为纯口型路径")
-                    # 退化轮不做擦除：作废本地旧对账（上一轮全 done），防
-                    # 旧凭据 + 降级轮新成片锁死就绪闸（凭据自卫生）
-                    try:
-                        (segments_dir / subu.SUBTITLE_DIRNAME /
-                         _SUBTITLE_ERASE_RESULT_FILENAME).unlink(
-                             missing_ok=True)
-                    except OSError:
-                        pass
-                    return None
+                    # 并集容器上传失败 = 字幕服务不可达/契约失约 → 硬中断
+                    # （不退化纯口型；显式 --replace-sub 失约不降级）
+                    _raise_subtitle_contract_error(
+                        f"并集容器上传失败（{e}）——字幕服务不可达，"
+                        f"替换原字幕无法执行")
                 print(f"  [提示] 并集容器上传第 1 次失败（{e}），重试一次")
 
         # 容器级擦除：部分失败（返回码 8）不中断；命令级失败也继续（回退原容器）
+        # —— 属设计稿 §4.5 段级擦除容错，维持降级（残留字幕可见），不中断
         print(f"远程字幕擦除: {video_path.name}"
               f"（{len(erase_components)} 个含字幕容器）...")
         try:
@@ -1368,10 +1403,11 @@ def _run_lipsync_stage(
     4c 客户端装配。lipsync_reanalyze=True 时 4a 跳过计划复用判定强制重分析。
     replace_sub=True 且字幕计划有效非空时走双开并集路径（字幕段∪口型窗
     容器进出：切容器→容器级擦除→逐容器逐语言生成→三段式装配）；字幕计划
-    缺失/陈旧/零检出/帧域闸异常时告警退化为现行 span 精确路径（纯口型路径
-    零改动）。失败一律「警告并继续」（翻译成片照常交付），结束时打印成功/
-    跳过/失败汇总；Ctrl+C 例外：通知服务端取消后原样上抛（由外层统一走 130
-    退出链路）。
+    零检出/帧域闸异常时告警退化为现行 span 精确路径（纯口型路径零改动）；
+    字幕计划缺失/陈旧 → 抛 ClientFatalError 硬中断（显式 --replace-sub 失约
+    不降级，2026-12-08 拍板）。其余失败一律「警告并继续」（翻译成片照常
+    交付），结束时打印成功/跳过/失败汇总；Ctrl+C 例外：通知服务端取消后
+    原样上抛（由外层统一走 130 退出链路）。
     """
     from audio_translate import _compute_dest_dir, _load_task_id
     from remote_client import RemoteScriptClient
@@ -1623,6 +1659,17 @@ def _need_compressed_upload(enable_visual_diarization: bool,
     return enable_visual_diarization or lipsync or replace_sub
 
 
+def _subtitle_analyze_source(data: dict, video_path: Path) -> Path:
+    """字幕分析的源文件：video_data 上传件优先；skipped 视频（成片已存在、
+    本次翻译跳过，data 为空）用其目录下的压缩件——预分析曾失败的任务普通
+    续跑时须就地补跑分析（2026-12-08 恢复路径）。压缩件缺失时返回该路径，
+    由调用方 is_file 判定缺失即跳过（不退回原片，避免音频形态误传）。"""
+    upload = data.get("upload")
+    if upload:
+        return Path(upload)
+    return build_compressed_upload_path(video_path)
+
+
 def _subtitle_prepare_stage(video_data: dict[Path, dict],
                             skipped_videos: list[Path],
                             server_url: str, *,
@@ -1631,7 +1678,8 @@ def _subtitle_prepare_stage(video_data: dict[Path, dict],
                             edit_rerun: bool = False) -> dict[Path, bool]:
     """Step 1.5：字幕预分析（--replace-sub，翻译前一次/任务）。
 
-    逐视频（video_data 内有 upload 的；已存在成片的 skipped_videos 跳过）：
+    逐视频（video_data 内有 upload 的；已存在成片且字幕计划在位的
+    skipped_videos 跳过）：
     - 计划可复用（sidecar 口径版本 + 压缩件 md5 一致）→ 仅刷新服务端
       source.srt 副本（幂等同内容覆盖），打印「字幕计划复用」；
     - 需重析 → 压缩视频上传建任务（回传 task_id；一次运行共用一个任务，
@@ -1639,8 +1687,9 @@ def _subtitle_prepare_stage(video_data: dict[Path, dict],
       同名 dest 由服务端 size 比对跳过重复上传）→
       远程 subtitle_stage.py analyze → 计划/源 SRT/风格元数据原子下载 →
       写客户端陈旧判定 sidecar（subtitle-plan.meta.json）。
-    失败不阻断：任何异常告警后翻译照常进行，该视频 replace_sub 失效。
-    返回 {video_path: 是否生效}，供批次②③ 的擦除/装配阶段消费。
+    失约即中断：客户端初始化失败 / 逐视频分析失败 → 抛 ClientFatalError
+    硬中断（显式 --replace-sub 不降级，2026-12-08 拍板）。
+    返回 {video_path: 是否生效}（诊断用；硬中断后分支不再到达）。
     edit_rerun=True 直接返回（本地/服务端产物已在，Step 2 照常消费）。
     """
     from audio_translate import (_compute_dest_dir, _load_task_id,
@@ -1653,15 +1702,24 @@ def _subtitle_prepare_stage(video_data: dict[Path, dict],
         return effective
 
     all_input_paths = list(video_data.keys())
-    if not all_input_paths:
+    # skipped_videos（成片已存在、本次翻译跳过）也纳入：字幕计划缺失/不可读
+    # 时须补跑预分析（普通续跑补不上计划），计划在位者循环内跳过。
+    entries: list[tuple[Path, dict, bool]] = [
+        (vp, data, False) for vp, data in video_data.items()]
+    entries += [(vp, {}, True) for vp in skipped_videos if vp not in video_data]
+    # 运行级 task_id 判定范围只含翻译视频（skipped 视频无上传件，不参与
+    # 「多输入共用任务」一致性判定）
+    if not all_input_paths and not entries:
         return effective
     # 运行级 task_id（对齐 audio_translate：一次运行共用一个任务）。
     # 批量模式读统一标记文件；非批量模式要求各视频目录标记一致（全缺 =
     # 新任务，全同 = 复用）。不一致/部分缺失时不介入，交由 Step 2
     # audio_translate 显式报错，避免跨任务混写。
     if task_id_dir is not None:
-        run_task_id = _load_task_id(all_input_paths[0], task_id_dir=task_id_dir)
-    else:
+        run_task_id = _load_task_id(
+            all_input_paths[0] if all_input_paths else entries[0][0],
+            task_id_dir=task_id_dir)
+    elif all_input_paths:
         ids = [_load_task_id(p) for p in all_input_paths]
         non_null = {i for i in ids if i}
         if len(non_null) > 1 or (non_null and any(i is None for i in ids)):
@@ -1669,20 +1727,39 @@ def _subtitle_prepare_stage(video_data: dict[Path, dict],
                   "（翻译阶段会显式报错）")
             return {p: False for p in all_input_paths}
         run_task_id = non_null.pop() if non_null else None
+    else:
+        run_task_id = _load_task_id(entries[0][0])
 
     try:
         client = RemoteScriptClient(server_url)
     except Exception as e:
-        # 初始化失败同属「字幕预分析不可用」：告警后照常翻译
-        print(f"[警告] 字幕预分析客户端初始化失败: {e}，"
-              f"替换原字幕不生效，翻译照常进行")
-        return effective
-    skipped_set = set(skipped_videos)
-    for video_path, data in video_data.items():
-        if video_path in skipped_set:
-            continue  # 成片已存在（本次翻译跳过），无需字幕预分析
-        analyze_source = Path(data["upload"])
+        # 初始化失败 = 字幕链前置失约：显式 --replace-sub 硬中断，不降级
+        _raise_subtitle_contract_error(
+            f"字幕预分析客户端初始化失败: {e}")
+    for video_path, data, is_skipped in entries:
+        if is_skipped:
+            # 成片已存在故翻译跳过，但字幕计划若「缺失/不可读」（plan is
+            # None）或「陈旧」（plan_staleness_reason 非 None，如分析口径
+            # 版本变更/sidecar 缺失）则预分析曾失败或已过期，普通续跑须
+            # 补跑分析（否则只能删成片才能补上计划）；计划在位且有效才维持
+            # 跳过（现行为不变）。
+            prev_segments = build_segments_dir(video_path)
+            prev_plan, _prev_err = subu.load_subtitle_plan(
+                subu.plan_path(prev_segments))
+            prev_stale = subu.plan_staleness_reason(
+                prev_plan,
+                subu.load_plan_meta(subu.plan_meta_path(prev_segments)),
+                None)
+            if prev_plan is not None and prev_stale is None:
+                continue
+        analyze_source = _subtitle_analyze_source(data, video_path)
         if not analyze_source.is_file():
+            if is_skipped:
+                # 恢复路径无分析源（压缩件缺失且无法本地压缩）→ 计划补不上
+                # = 字幕链前置失约，硬中断（不降级跑完没换字幕）
+                _raise_subtitle_contract_error(
+                    f"{video_path.name} 字幕计划缺失/陈旧且分析源缺失"
+                    f"（{analyze_source.name}），无法补跑字幕分析")
             continue  # Step 1 抽取/压缩失败的视频已不在 video_data
         try:
             segments_dir = build_segments_dir(video_path)
@@ -1722,7 +1799,8 @@ def _subtitle_prepare_stage(video_data: dict[Path, dict],
             # 首次建任务后回写全部输入目录：多输入共用同一任务（对齐
             # audio_translate），避免 .vt_task_id 不一致导致 Step 2 报错
             run_task_id = task_id
-            _save_task_id_all(all_input_paths, task_id, task_id_dir=task_id_dir)
+            id_targets = list(dict.fromkeys([*all_input_paths, video_path]))
+            _save_task_id_all(id_targets, task_id, task_id_dir=task_id_dir)
             print(f"远程字幕分析: {video_path.name}（GPU）...")
             _run_remote_script(client, "subtitle_stage.py",
                                ["analyze", remote_video], task_id, "字幕分析")
@@ -1753,10 +1831,13 @@ def _subtitle_prepare_stage(video_data: dict[Path, dict],
             effective[video_path] = True
         except KeyboardInterrupt:
             raise
+        except ClientFatalError:
+            raise
         except Exception as e:
-            print(f"[警告] 字幕分析失败 {video_path.name}: {e}，"
-                  f"替换原字幕不生效，翻译照常进行")
-            effective[video_path] = False
+            # 分析失败 = 字幕链前置失约：显式 --replace-sub 硬中断，不降级；
+            # 错误信息带底层异常全文，让用户看出是哪个服务没起
+            _raise_subtitle_contract_error(
+                f"字幕分析失败 {video_path.name}: {e}")
     if effective:
         ok = sum(1 for v in effective.values() if v)
         print(f"--- 字幕预分析: 生效 {ok} / 失效 {len(effective) - ok} ---")
@@ -2106,10 +2187,10 @@ def _run_subtitle_stage(
 ) -> None:
     """Step 3.5：字幕替换（--replace-sub 单开；双开由 Step 4 承载）。
 
-    流程：字幕计划可用性校验（复用序：加载 → 空段告警跳过 → 陈旧跳过 →
-    帧域与基底差 >1 告警）→ 源网格直切段（帧数钉死）→ 上传 → 现有 1:1
-    erase_batch 原样执行 → 下载段级擦除产物 → 逐语言三段式装配（concat
-    基底+擦除段替换 → 贴字 → 混音）→ `{stem}_translated_{lang}_sub.mp4`。
+    流程：字幕计划可用性校验（复用序：加载 → 计划缺失/陈旧硬中断 → 空段
+    告警跳过 → 帧域与基底差 >1 告警）→ 源网格直切段（帧数钉死）→ 上传 →
+    现有 1:1 erase_batch 原样执行 → 下载段级擦除产物 → 逐语言三段式装配
+    （concat 基底+擦除段替换 → 贴字 → 混音）→ `{stem}_translated_{lang}_sub.mp4`。
 
     基底裁定（总控 2026-12-03）：纯单开（无 -v 无 --lipsync）= 原片（压缩
     件源帧率保域 → 原片基底、原分辨率）；-v 同开 = Step 1 压缩件（720/25
@@ -2117,9 +2198,12 @@ def _run_subtitle_stage(
     （容差 0.01，只吸收记法噪声）时：纯单开回退压缩件（域恒匹配，720p
     交付），压缩件也缺/不符 → 跳过该视频（帧域无法对齐不错位出片）。n_total 与装配 fps 均取基底 probe 实测。
 
-    失败一律「警告并继续」（翻译成片照常交付）：段擦除失败/产物不可用 →
-    该段保留原画面（残留字幕可见）；装配失败重试一次，仍失败保留旧产物；
-    Ctrl+C 通知服务端取消后原样上抛（外层统一走 130 退出链路）。
+    前置失约（计划缺失/不可读/陈旧、客户端构造失败、计划/切片上传失败、
+    远程擦除任务未成功）→ 抛 ClientFatalError 硬中断（显式 --replace-sub
+    不降级，2026-12-08 拍板）；零检出（视频本无烧录字幕）属内容事实仍降级
+    跳过。其余失败「警告并继续」（翻译成片照常交付）：单段擦除失败/产物
+    不可用 → 该段保留原画面（残留字幕可见，§4.5 段级容错）；装配失败重试
+    一次，仍失败保留旧产物；Ctrl+C 通知服务端取消后原样上抛（外层走 130 退出链路）。
     """
     from audio_translate import _compute_dest_dir, _load_task_id
     from remote_client import RemoteScriptClient
@@ -2128,7 +2212,12 @@ def _run_subtitle_stage(
         (v, {"upload": v.with_suffix(".mp3")}) for v in skipped_videos
     ]
 
-    client = RemoteScriptClient(server_url)
+    try:
+        client = RemoteScriptClient(server_url)
+    except Exception as e:
+        # 客户端构造失败 = 字幕链前置失约：显式 --replace-sub 硬中断
+        _raise_subtitle_contract_error(
+            f"字幕替换客户端初始化失败: {e}")
     succeeded: list[str] = []
     failures: list[tuple[str, str]] = []
     skipped = 0
@@ -2145,11 +2234,12 @@ def _run_subtitle_stage(
         sub_plan_file = subu.plan_path(segments_dir)
         sub_plan, plan_err = subu.load_subtitle_plan(sub_plan_file)
         if sub_plan is None:
-            print(f"[警告] 字幕计划不可用（{plan_err}），跳过字幕替换: {label}")
-            skipped += 1
-            continue
+            # 失约（计划缺失/不可读）→ 硬中断，不跳过（显式 --replace-sub）
+            _raise_subtitle_contract_error(
+                f"字幕计划不可用（{plan_err}），跳过即替换原字幕不生效: {label}")
         segments = sub_plan.get('segments') or []
         if not segments:
+            # 零检出 = 内容事实（视频本无烧录字幕），非失约，维持降级跳过
             print(f"[提示] 字幕计划零检出（空 segments），跳过字幕替换: {label}")
             skipped += 1
             continue
@@ -2157,9 +2247,9 @@ def _run_subtitle_stage(
             sub_plan, subu.load_plan_meta(subu.plan_meta_path(segments_dir)),
             None)
         if stale is not None:
-            print(f"[警告] 字幕计划陈旧（{stale}），跳过字幕替换: {label}")
-            skipped += 1
-            continue
+            # 计划陈旧 = 前置失约（分析未按当前口径产出）→ 硬中断
+            _raise_subtitle_contract_error(
+                f"字幕计划陈旧（{stale}），跳过即替换原字幕不生效: {label}")
 
         # 基底裁定：纯单开=原片；-v 同开=Step 1 压缩件（压缩失败回退原片）
         compressed = build_compressed_upload_path(video_path)
@@ -2251,71 +2341,63 @@ def _run_subtitle_stage(
         remote_out_dir = f"{remote_sub_dir}/{subu.SUBTITLE_ERASED_DIRNAME}"
         remote_files: list[str] = []
 
-        # 2) 上传 plan + 段切片（上传失败重试一次，镜像并集链先例）
-        upload_ok = True
+        # 2) 上传 plan + 段切片（上传失败 = 服务不可达/契约失约 → 硬中断）
         try:
             client.upload(sub_plan_file, task_id=task_id, dest_path=remote_plan)
         except Exception as e:
-            print(f"  [警告] 字幕计划上传失败（{e}）——本次跳过擦除，"
-                  f"原字幕残留可见")
-            upload_ok = False
-        if upload_ok:
-            for attempt in (1, 2):
-                try:
-                    for clip in clips:
-                        rel = f"{remote_sub_dir}/{clip.name}"
-                        client.upload(clip, task_id=task_id, dest_path=rel)
-                        if rel not in remote_files:
-                            remote_files.append(rel)
-                    break
-                except Exception as e:
-                    if attempt == 2:
-                        print(f"  [警告] 字幕段切片上传失败（{e}）——"
-                              f"本次跳过擦除，原字幕残留可见")
-                        upload_ok = False
-                    else:
-                        print(f"  [提示] 字幕段切片上传第 1 次失败（{e}），"
-                              f"重试一次")
+            _raise_subtitle_contract_error(
+                f"字幕计划上传失败（{e}）——字幕服务不可达，"
+                f"替换原字幕无法执行")
+        for attempt in (1, 2):
+            try:
+                for clip in clips:
+                    rel = f"{remote_sub_dir}/{clip.name}"
+                    client.upload(clip, task_id=task_id, dest_path=rel)
+                    if rel not in remote_files:
+                        remote_files.append(rel)
+                break
+            except Exception as e:
+                if attempt == 2:
+                    _raise_subtitle_contract_error(
+                        f"字幕段切片上传失败（{e}）——字幕服务不可达，"
+                        f"替换原字幕无法执行")
+                print(f"  [提示] 字幕段切片上传第 1 次失败（{e}），"
+                      f"重试一次")
 
         # 3) 段级擦除（现有 1:1 erase_batch 原样用）→ 下载擦除段
         result_path = (segments_dir / subu.SUBTITLE_DIRNAME /
                        _SUBTITLE_ERASE_RESULT_FILENAME)
         erased: dict[str, Path] = {}
-        if upload_ok:
-            print(f"远程字幕擦除: {label}（{len(segments)} 段）...")
-            try:
-                _run_remote_script(
-                    client, "subtitle_stage.py",
-                    ["erase_batch", remote_sub_dir, remote_plan,
-                     remote_out_dir],
-                    task_id, "字幕擦除", ok_codes=(0, 8))
-            except KeyboardInterrupt:
-                raise
-            except Exception as e:
-                print(f"  [警告] 字幕擦除失败（{e}）——原字幕残留可见")
-            # 对账文件：先删旧本地副本，防下载失败误读上一轮结果
-            try:
-                result_path.unlink(missing_ok=True)
-            except OSError:
-                pass
-            result_rel = f"{remote_out_dir}/{_SUBTITLE_ERASE_RESULT_FILENAME}"
-            try:
-                _atomic_download(client, task_id, result_rel, result_path)
-                remote_files.append(result_rel)
-            except Exception as e:
-                print(f"  [警告] 擦除对账文件下载失败（按原画面装配）: {e}")
-            erased, erased_remote = _download_subtitle_erased(
-                client, task_id, segments_dir, remote_out_dir, result_path,
-                segments, sub_plan_file, base_dims)
-            remote_files.extend(erased_remote)
-        else:
-            # 上传失败轮跳过擦除：旧本地对账（上一轮全 done）同步作废，防
-            # 降级轮「原字幕+新贴字」成片凭旧凭据被就绪闸永久误判（凭据
-            # 自卫生，镜像上行擦除前删除）
-            try:
-                result_path.unlink(missing_ok=True)
-            except OSError:
-                pass
+        print(f"远程字幕擦除: {label}（{len(segments)} 段）...")
+        try:
+            _run_remote_script(
+                client, "subtitle_stage.py",
+                ["erase_batch", remote_sub_dir, remote_plan,
+                 remote_out_dir],
+                task_id, "字幕擦除", ok_codes=(0, 8))
+        except KeyboardInterrupt:
+            raise
+        except Exception as e:
+            # 远程擦除任务未成功 = 字幕服务不可达/契约失约 → 硬中断（不降级
+            # 出「原字幕+新贴字」错片）；单段擦除失败由对账结果按段保留原画面
+            _raise_subtitle_contract_error(
+                f"字幕擦除任务未成功（{e}）——字幕服务不可达，"
+                f"替换原字幕无法执行")
+        # 对账文件：先删旧本地副本，防下载失败误读上一轮结果
+        try:
+            result_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        result_rel = f"{remote_out_dir}/{_SUBTITLE_ERASE_RESULT_FILENAME}"
+        try:
+            _atomic_download(client, task_id, result_rel, result_path)
+            remote_files.append(result_rel)
+        except Exception as e:
+            print(f"  [警告] 擦除对账文件下载失败（按原画面装配）: {e}")
+        erased, erased_remote = _download_subtitle_erased(
+            client, task_id, segments_dir, remote_out_dir, result_path,
+            segments, sub_plan_file, base_dims)
+        remote_files.extend(erased_remote)
 
         # 可用擦除段 → (segment_id, 0-based 含端帧区间)，逐语言共用
         covered: list[tuple[str, tuple[int, int]]] = []
@@ -2579,6 +2661,70 @@ def process_video_pipeline(
         ):
             print(f"所有目标视频已存在，跳过: {video_path}")
             skipped_videos.append(video_path)
+            if replace_sub:
+                # 字幕分析源压缩件按需生成（R4/R5）：仅当字幕计划「缺失/不可读
+                # 或陈旧」时补跑分析才需要分析源——计划在位且有效则无人消费，
+                # 跳过压缩（R5）。需要时镜像主路径三重复用校验（mtime 新于原片
+                # + 短边相符 + 帧率相符），不符即重压（老任务遗留不同口径压缩
+                # 件必须重压，防字幕 plan 帧域与切片帧域错位，R4）。
+                segments_dir = build_segments_dir(video_path)
+                prev_plan, _perr = subu.load_subtitle_plan(
+                    subu.plan_path(segments_dir))
+                prev_stale = subu.plan_staleness_reason(
+                    prev_plan,
+                    subu.load_plan_meta(subu.plan_meta_path(segments_dir)),
+                    None)
+                if prev_plan is None or prev_stale is not None:
+                    compressed_path = build_compressed_upload_path(video_path)
+                    try:
+                        source_info = lsu.probe_video_stream(video_path)
+                    except Exception as e:
+                        source_info = None
+                        print(f"[警告] 原视频探测失败，压缩件复用按目标短边"
+                              f"判定: {e}")
+                    target_short_side, target_fps = 720, 25
+                    if not (enable_visual_diarization or lipsync):
+                        source_fps = (int(round(source_info['fps']))
+                                      if source_info is not None else 0)
+                        if source_fps > 0:
+                            target_fps = source_fps
+                    source_short = (min(source_info['width'],
+                                       source_info['height'])
+                                    if source_info is not None else 0)
+                    expected_short = (min(target_short_side, source_short)
+                                      if source_short > 0
+                                      else target_short_side)
+                    reuse_compressed = False
+                    if compressed_path.exists() and \
+                            compressed_path.stat().st_mtime >= \
+                            video_path.stat().st_mtime:
+                        try:
+                            comp_info = lsu.probe_video_stream(compressed_path)
+                            actual_short = min(comp_info['width'],
+                                               comp_info['height'])
+                            actual_fps = comp_info['fps']
+                            if actual_short == expected_short and \
+                                    abs(actual_fps - target_fps) <= 0.5:
+                                reuse_compressed = True
+                            else:
+                                print(f"[压缩件口径不符：实际 {actual_short}p/"
+                                      f"{actual_fps:g}fps，期望 {expected_short}p/"
+                                      f"{target_fps}fps，重新压缩]")
+                        except Exception as e:
+                            print(f"[压缩件探测失败：{e}，重新压缩]")
+                    if reuse_compressed:
+                        print(f"压缩视频已存在: {compressed_path.name}，"
+                              f"跳过压缩。")
+                    else:
+                        try:
+                            compress_video_for_upload(
+                                video_path, compressed_path,
+                                target_short_side=target_short_side,
+                                target_fps=target_fps, use_gpu=use_gpu)
+                            print(f"压缩视频（字幕预分析恢复源）: "
+                                  f"{compressed_path.name}")
+                        except Exception as e:
+                            print(f"[警告] 压缩视频失败 {video_path}: {e}")
             continue
 
         if edit_rerun:
@@ -2654,11 +2800,10 @@ def process_video_pipeline(
             if reuse_compressed:
                 print(f"压缩视频已存在: {compressed_path.name}，跳过压缩。")
             else:
-                # 重压路径：含「压缩件旧于原视频」与「口径不符」两种场景；
-                # 原视频同名替换后不重压会让 md5 判据失真（同 Step 4 口径）
+                # 先打印压缩口径（两种收尾共用），再按模式分流失败语义
+                print(f"压缩视频到 {expected_short}p/{fps_note}{short_note}: "
+                      f"{video_path.name}...")
                 try:
-                    print(f"压缩视频到 {expected_short}p/{fps_note}{short_note}: "
-                          f"{video_path.name}...")
                     # 传入目标短边（「短边不放大」由函数内部按源短边处理）
                     compress_video_for_upload(
                         video_path, compressed_path,
@@ -2670,6 +2815,12 @@ def process_video_pipeline(
                     comp_size = compressed_path.stat().st_size / (1024 * 1024)
                     print(f"压缩完成: {orig_size:.1f}MB -> {comp_size:.1f}MB")
                 except Exception as e:
+                    if replace_sub and not lipsync:
+                        # --replace-sub 单开（-v 关）：本压缩件即字幕分析源，
+                        # 显式开关失约 = 硬中断——不得退回原片降级（否则分析
+                        # 跑原片、下游硬中断，错误源被掩盖）
+                        _raise_subtitle_contract_error(
+                            f"字幕分析源压缩失败 {video_path.name}: {e}")
                     print(f"压缩视频失败 {video_path}: {e}，回退到上传原视频")
                     compressed_path = video_path
             video_data[video_path] = {"upload": compressed_path}
@@ -2699,9 +2850,9 @@ def process_video_pipeline(
 
     # ── Step 1.5: 字幕预分析（--replace-sub）────────────────
     # 翻译前：压缩视频上传建任务 → subtitle analyze → 计划/源 SRT/风格元数据
-    # 落本地；Step 2 服务端翻译链消费 source.srt。失败一律告警后继续翻译
-    # （该视频 replace_sub 失效）。函数返回 {video_path: 是否生效}，
-    # 批次②③ 的擦除/装配阶段在此接收该映射。
+    # 落本地；Step 2 服务端翻译链消费 source.srt。显式 --replace-sub 前置失约
+    # （服务不可达/分析失败/计划缺失或陈旧）→ 抛 ClientFatalError 硬中断，
+    # 不降级继续（2026-12-08 拍板）。
     if replace_sub:
         _subtitle_prepare_stage(
             video_data, skipped_videos, server_url,
@@ -2983,6 +3134,10 @@ def process_video_pipeline(
                 use_gpu=use_gpu)
         except KeyboardInterrupt:
             raise
+        except ClientFatalError:
+            # 显式 --replace-sub 字幕链前置失约 = 硬中断（2026-12-08 拍板），
+            # 不再兜底降级——原样上抛由入口 >>> ERROR + 非零退出
+            raise
         except Exception as e:
             # 兜底：阶段级异常也不中断已完成的翻译成片交付
             print(f"[警告] 字幕替换阶段异常，已跳过: {e}")
@@ -3015,6 +3170,9 @@ def process_video_pipeline(
                 video_data, skipped_videos, target_codes,
                 server_url, **step_kwargs)
         except KeyboardInterrupt:
+            raise
+        except ClientFatalError:
+            # 双开并集：显式 --replace-sub 字幕链前置失约 = 硬中断，不兜底降级
             raise
         except Exception as e:
             # 兜底：阶段级异常也不中断已完成的翻译成片交付
@@ -3242,6 +3400,12 @@ def main():
     except KeyboardInterrupt:
         print("\n\n用户取消，视频翻译流程已中断。")
         sys.exit(130)
+    except ClientFatalError as e:
+        # 显式开关失约 = 硬中断：复用 audio_translate 的客户端可见错误码形态
+        # （>>> ERROR: {code} | {message} + 非零退出），不降级继续
+        print(f"{CLIENT_VISIBLE_LOG_PREFIX} ERROR: {e.code} | {e.message}")
+        print("错误代码说明请参考: 错误代码说明.md")
+        sys.exit(1)
     except Exception as e:
         print(f"错误: {e}")
         sys.exit(1)

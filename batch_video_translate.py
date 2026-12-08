@@ -46,11 +46,16 @@ from Common.config import (
     TTS_AWARE_MIN_CANDIDATE_COUNT,
     TTS_AWARE_MAX_DURATION_RETRIES,
     FINAL_AUDIO_LUFS,
+    CLIENT_VISIBLE_LOG_PREFIX,
 )
 from Common.language_map import normalize_target_language_codes
 from Common.tts_languages import ALL_TTS_LANGUAGE_CODES
 from Common.video_utils import get_video_duration
-from video_translate import DEFAULT_MODELS, _speech_rate_preference_arg
+from video_translate import (
+    DEFAULT_MODELS,
+    ClientFatalError,
+    _speech_rate_preference_arg,
+)
 from remote_client import resolve_server
 
 
@@ -487,6 +492,12 @@ def main():
         sys.exit(130)
     except SystemExit:
         raise
+    except ClientFatalError as e:
+        # 显式开关失约 = 硬中断：与 video_translate.main 同形态
+        # （>>> ERROR: {code} | {message} + 非零退出），不降级继续
+        print(f"{CLIENT_VISIBLE_LOG_PREFIX} ERROR: {e.code} | {e.message}")
+        print("错误代码说明请参考: 错误代码说明.md")
+        sys.exit(1)
     except Exception as e:
         _log(f"[错误] {e}")
         sys.exit(1)

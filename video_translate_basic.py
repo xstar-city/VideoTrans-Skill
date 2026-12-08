@@ -34,9 +34,13 @@ from pathlib import Path
 
 from Common.asr_languages import ALL_ASR_LANGUAGE_CODES
 from Common.tts_languages import ALL_TTS_LANGUAGE_CODES
-from Common.config import FINAL_AUDIO_LUFS
+from Common.config import CLIENT_VISIBLE_LOG_PREFIX, FINAL_AUDIO_LUFS
 from remote_client import resolve_server
-from video_translate import DEFAULT_MODELS, process_video_pipeline
+from video_translate import (
+    DEFAULT_MODELS,
+    ClientFatalError,
+    process_video_pipeline,
+)
 
 
 def main():
@@ -185,6 +189,12 @@ def main():
     except KeyboardInterrupt:
         print("\n\n用户取消，视频翻译流程已中断。")
         sys.exit(130)
+    except ClientFatalError as e:
+        # 显式开关失约 = 硬中断：与 video_translate.main 同形态
+        # （>>> ERROR: {code} | {message} + 非零退出），不降级继续
+        print(f"{CLIENT_VISIBLE_LOG_PREFIX} ERROR: {e.code} | {e.message}")
+        print("错误代码说明请参考: 错误代码说明.md")
+        sys.exit(1)
     except Exception as e:
         print(f"错误: {e}")
         sys.exit(1)

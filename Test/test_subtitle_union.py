@@ -826,7 +826,7 @@ class TestSubtitleBaseFpsGate(unittest.TestCase):
 
 
 class TestCredentialHygiene(unittest.TestCase):
-    """上传失败退化轮作废旧擦除对账（P1a 凭据自卫生）。"""
+    """上传失败 = 契约失约 → 硬中断不降级（2026-12-08 拍板）；不再清理退化轮凭据。"""
 
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -851,7 +851,8 @@ class TestCredentialHygiene(unittest.TestCase):
     def tearDown(self):
         self._tmp.cleanup()
 
-    def test_subtitle_stage_upload_failure_unlinks_credential(self):
+    def test_subtitle_stage_upload_failure_raises(self):
+        """计划上传失败 = 字幕服务不可达/契约失约 → 硬中断（不降级跳过擦除）。"""
         class FailingClient:
             def __init__(self, url):
                 pass
@@ -873,12 +874,15 @@ class TestCredentialHygiene(unittest.TestCase):
                 mock.patch.object(vt, '_subtitle_products_ready',
                                   lambda *a, **k: False), \
                 contextlib.redirect_stdout(io.StringIO()):
-            vt._run_subtitle_stage(
-                {self.video: {'upload': self.video}}, [], ['en'],
-                'http://mock')
-        self.assertFalse(self.result.exists())
+            with self.assertRaises(vt.ClientFatalError) as cm:
+                vt._run_subtitle_stage(
+                    {self.video: {'upload': self.video}}, [], ['en'],
+                    'http://mock')
+        self.assertEqual(cm.exception.code, 'E_SUBTITLE')
+        self.assertIn('上传失败', cm.exception.message)
 
-    def test_union_prepare_upload_failure_unlinks_credential(self):
+    def test_union_prepare_upload_failure_raises(self):
+        """并集容器上传失败 = 字幕服务不可达/契约失约 → 硬中断（不退化纯口型）。"""
         class FlakyClient:
             def __init__(self):
                 self.uploads = 0
@@ -901,11 +905,375 @@ class TestCredentialHygiene(unittest.TestCase):
         with mock.patch.object(vt.subu, 'cut_union_containers',
                                lambda *a, **k: []), \
                 contextlib.redirect_stdout(io.StringIO()):
-            ctx = vt._union_prepare(
-                FlakyClient(), 'task-1', 'remotejob', self.video,
-                self.segments_dir, plan, spans, (1280, 720), (320, 240))
-        self.assertIsNone(ctx)
-        self.assertFalse(self.result.exists())
+            with self.assertRaises(vt.ClientFatalError) as cm:
+                vt._union_prepare(
+                    FlakyClient(), 'task-1', 'remotejob', self.video,
+                    self.segments_dir, plan, spans, (1280, 720), (320, 240))
+        self.assertEqual(cm.exception.code, 'E_SUBTITLE')
+        self.assertIn('上传失败', cm.exception.message)
+
+
+class TestSubtitleContractHardInterrupt(unittest.TestCase):
+    """2026-12-08 拍板：显式 --replace-sub 字幕链前置失约 = 硬中断不降级；
+    零检出（内容事实）仍降级。共 14 例：
+    - 预分析（C1/R3/R6①③）：客户端初始化失败、逐视频分析失败带底层详情、
+      skipped 计划缺失补跑、skipped 陈旧计划补跑、skipped 计划+分析源双缺
+      中断、skipped 计划有效维持跳过（6）
+    - 消费段单开（C3/R2/R6②）：计划不可用/陈旧中断、零检出降级、客户端
+      构造失败中断、远程擦除任务失败中断（5）
+    - 双开并集（C3/R2）：计划不可用/陈旧中断、零检出降级（3）
+    - 上传失败契约失约中断见 TestCredentialHygiene（2 例，另计）
+    """
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self._tmp.name)
+        self.video = self.dir / '1' / '1.mp4'
+        self.video.parent.mkdir()
+        self.video.write_bytes(b'v')
+        self.segments_dir = vt.build_segments_dir(self.video)
+        (self.segments_dir / subu.SUBTITLE_DIRNAME).mkdir(parents=True)
+        self.upload = self.video.parent / '1_upload.mp4'
+        self.upload.write_bytes(b'u')
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _patches(self, client):
+        return (
+            mock.patch.object(remote_client, 'RemoteScriptClient',
+                              lambda url: client if not callable(client)
+                              else client(url)),
+            mock.patch.object(audio_translate, '_load_task_id',
+                              lambda v, task_id_dir=None: 'task-1'),
+            mock.patch.object(audio_translate, '_compute_dest_dir',
+                              lambda v: 'job'),
+            mock.patch.object(audio_translate, '_save_task_id_all',
+                              lambda *a, **k: None),
+        )
+
+    def _run_stage(self, client, buf):
+        p1, p2, p3, p4 = self._patches(client)
+        with p1, p2, p3, p4, contextlib.redirect_stdout(buf):
+            vt._run_subtitle_stage(
+                {self.video: {'upload': self.upload}}, [], ['en'],
+                'http://mock')
+
+    # ── C3 消费侧：计划不可用 / 陈旧 → 硬中断 ──────────────
+    def test_run_stage_plan_missing_raises(self):
+        buf = io.StringIO()
+        with self.assertRaises(vt.ClientFatalError) as cm:
+            self._run_stage(mock.Mock(), buf)
+        self.assertEqual(cm.exception.code, 'E_SUBTITLE')
+        self.assertIn('字幕计划不可用', cm.exception.message)
+
+    def test_run_stage_plan_stale_raises(self):
+        subu.plan_path(self.segments_dir).write_text(
+            json.dumps(_plan([_seg('seg-001', 1, 10)])), encoding='utf-8')
+        # 无 sidecar meta → plan_staleness_reason 判「存档指纹缺失」
+        buf = io.StringIO()
+        with self.assertRaises(vt.ClientFatalError) as cm:
+            self._run_stage(mock.Mock(), buf)
+        self.assertEqual(cm.exception.code, 'E_SUBTITLE')
+        self.assertIn('陈旧', cm.exception.message)
+
+    def test_run_stage_zero_detection_still_degrades(self):
+        subu.plan_path(self.segments_dir).write_text(
+            json.dumps(_plan([])), encoding='utf-8')
+        buf = io.StringIO()
+        # 零检出 = 内容事实，不抛错、降级跳过
+        self._run_stage(mock.Mock(), buf)
+        out = buf.getvalue()
+        self.assertIn('零检出', out)
+        self.assertIn('跳过字幕替换', out)
+
+    # ── C3 双开并集：计划不可用 / 陈旧 → 硬中断；零检出降级 ──
+    def _union(self, buf):
+        plan = {'analysis': {'n_total_frames': 120}}
+        with contextlib.redirect_stdout(buf):
+            return vt._union_prepare(
+                mock.Mock(), 'task-1', 'job', self.video, self.segments_dir,
+                plan, [], (1280, 720), (320, 240))
+
+    def test_union_plan_missing_raises(self):
+        with self.assertRaises(vt.ClientFatalError) as cm:
+            self._union(io.StringIO())
+        self.assertEqual(cm.exception.code, 'E_SUBTITLE')
+        self.assertIn('字幕计划不可用', cm.exception.message)
+
+    def test_union_plan_stale_raises(self):
+        subu.plan_path(self.segments_dir).write_text(
+            json.dumps(_plan([_seg('seg-001', 1, 10)])), encoding='utf-8')
+        with self.assertRaises(vt.ClientFatalError) as cm:
+            self._union(io.StringIO())
+        self.assertIn('陈旧', cm.exception.message)
+
+    def test_union_zero_detection_degrades_to_none(self):
+        subu.plan_path(self.segments_dir).write_text(
+            json.dumps(_plan([])), encoding='utf-8')
+        buf = io.StringIO()
+        self.assertIsNone(self._union(buf))
+        self.assertIn('零检出', buf.getvalue())
+
+    # ── R6② 消费段服务不可达 → 硬中断 ──
+    def _run_stage_with(self, client, ready_plan=True):
+        """跑到 _run_subtitle_stage 外层；ready_plan 写有效计划。"""
+        if ready_plan:
+            subu.plan_path(self.segments_dir).write_text(
+                json.dumps(_plan([_seg('seg-001', 1, 10)])), encoding='utf-8')
+            subu.write_plan_meta(
+                subu.plan_meta_path(self.segments_dir), self.video)
+        info = {'width': 320, 'height': 240, 'fps': 25.0, 'nb_frames': 120}
+        buf = io.StringIO()
+        p1, p2, p3, p4 = self._patches(client)
+        with p1, p2, p3, p4, \
+                mock.patch.object(vt.lsu, 'probe_video_stream',
+                                  lambda p: dict(info)), \
+                mock.patch.object(vt, '_subtitle_products_ready',
+                                  lambda *a, **k: False), \
+                contextlib.redirect_stdout(buf):
+            vt._run_subtitle_stage(
+                {self.video: {'upload': self.upload}}, [], ['en'],
+                'http://mock')
+
+    def test_run_stage_client_init_failure_raises(self):
+        def boom(url):
+            raise ConnectionError('Errno 101 NameResolutionError')
+
+        with self.assertRaises(vt.ClientFatalError) as cm:
+            self._run_stage_with(boom, ready_plan=False)
+        self.assertEqual(cm.exception.code, 'E_SUBTITLE')
+        self.assertIn('初始化失败', cm.exception.message)
+
+    def test_run_stage_erase_task_failure_raises(self):
+        class EraseFailClient:
+            def upload(self, *a, **k):
+                return {}
+
+            def run(self, *a, **k):
+                return {}
+
+            def wait(self, *a, **k):
+                return {'status': 'failed', 'return_code': 1}
+
+        with mock.patch.object(vt.subu, 'cut_segment_clips',
+                               lambda *a, **k: [self.upload]):
+            with self.assertRaises(vt.ClientFatalError) as cm:
+                self._run_stage_with(lambda url: EraseFailClient())
+        self.assertEqual(cm.exception.code, 'E_SUBTITLE')
+        self.assertIn('擦除', cm.exception.message)
+
+    # ── C1 预分析：客户端初始化失败 / 逐视频分析失败 → 硬中断 ──
+    def test_prepare_client_init_failure_raises(self):
+        def boom(url):
+            raise RuntimeError('init down')
+
+        buf = io.StringIO()
+        p1, p2, p3, p4 = self._patches(boom)
+        with p1, p2, p3, p4, contextlib.redirect_stdout(buf):
+            with self.assertRaises(vt.ClientFatalError) as cm:
+                vt._subtitle_prepare_stage(
+                    {self.video: {'upload': self.upload}}, [], 'http://mock')
+        self.assertEqual(cm.exception.code, 'E_SUBTITLE')
+        self.assertIn('初始化失败', cm.exception.message)
+
+    def test_prepare_analysis_failure_raises_with_detail(self):
+        class FailingClient:
+            def upload(self, *a, **k):
+                raise ConnectionError('Errno 101 NameResolutionError')
+
+        buf = io.StringIO()
+        p1, p2, p3, p4 = self._patches(lambda url: FailingClient())
+        with p1, p2, p3, p4, contextlib.redirect_stdout(buf):
+            with self.assertRaises(vt.ClientFatalError) as cm:
+                vt._subtitle_prepare_stage(
+                    {self.video: {'upload': self.upload}}, [], 'http://mock')
+        self.assertEqual(cm.exception.code, 'E_SUBTITLE')
+        # 底层异常全文进错误信息（让用户看出哪个服务没起）
+        self.assertIn('Errno 101', cm.exception.message)
+        self.assertIn('1.mp4', cm.exception.message)
+
+    # ── C2 续跑恢复：skipped 视频计划缺失 → 补跑（不再静默跳过） ──
+    def test_prepare_skipped_missing_plan_attempts_analysis(self):
+        calls = []
+
+        class RecordingClient:
+            def upload(self, *a, **k):
+                calls.append(a)
+                raise ConnectionError('net down')
+
+        # skipped 视频（无 video_data 上传件）；分析源用压缩件
+        vt.build_compressed_upload_path(self.video).write_bytes(b'c')
+        buf = io.StringIO()
+        p1, p2, p3, p4 = self._patches(lambda url: RecordingClient())
+        with p1, p2, p3, p4, contextlib.redirect_stdout(buf):
+            with self.assertRaises(vt.ClientFatalError):
+                vt._subtitle_prepare_stage(
+                    {}, [self.video], 'http://mock')
+        self.assertTrue(calls, '计划缺失的 skipped 视频应尝试补跑分析，不得静默跳过')
+
+    # ── R6① skipped + 计划缺失 + 分析源缺失 → E_SUBTITLE 兜底中断 ──
+    def test_prepare_skipped_plan_and_source_missing_raises(self):
+        # 不建压缩件、不建计划：_subtitle_analyze_source 返回缺失路径
+        buf = io.StringIO()
+        p1, p2, p3, p4 = self._patches(lambda url: mock.Mock())
+        with p1, p2, p3, p4, contextlib.redirect_stdout(buf):
+            with self.assertRaises(vt.ClientFatalError) as cm:
+                vt._subtitle_prepare_stage({}, [self.video], 'http://mock')
+        self.assertEqual(cm.exception.code, 'E_SUBTITLE')
+        self.assertIn('分析源缺失', cm.exception.message)
+
+    # ── R6③ 陈旧计划（sidecar 缺失）→ 补跑，不静默跳过 ──
+    def test_prepare_skipped_stale_plan_attempts_analysis(self):
+        # 计划在位但无 sidecar meta → plan_staleness_reason 非 None（陈旧）
+        subu.plan_path(self.segments_dir).write_text(
+            json.dumps(_plan([_seg('seg-001', 1, 10)])), encoding='utf-8')
+        vt.build_compressed_upload_path(self.video).write_bytes(b'c')
+        calls = []
+
+        class RecordingClient:
+            def upload(self, *a, **k):
+                calls.append(a)
+                raise ConnectionError('net down')
+
+        buf = io.StringIO()
+        p1, p2, p3, p4 = self._patches(lambda url: RecordingClient())
+        with p1, p2, p3, p4, contextlib.redirect_stdout(buf):
+            with self.assertRaises(vt.ClientFatalError):
+                vt._subtitle_prepare_stage({}, [self.video], 'http://mock')
+        self.assertTrue(calls, '陈旧计划的 skipped 视频应补跑分析，不得静默跳过')
+
+    def test_prepare_skipped_with_valid_plan_skips(self):
+        subu.plan_path(self.segments_dir).write_text(
+            json.dumps(_plan([_seg('seg-001', 1, 10)])), encoding='utf-8')
+        # 计划在位且有效（R3 新口径：陈旧也要补跑）——写 sidecar 使非陈旧
+        subu.write_plan_meta(subu.plan_meta_path(self.segments_dir), self.video)
+        calls = []
+
+        class RecordingClient:
+            def upload(self, *a, **k):
+                calls.append(a)
+
+        buf = io.StringIO()
+        p1, p2, p3, p4 = self._patches(lambda url: RecordingClient())
+        with p1, p2, p3, p4, contextlib.redirect_stdout(buf):
+            effective = vt._subtitle_prepare_stage(
+                {}, [self.video], 'http://mock')
+        self.assertEqual(effective, {})
+        self.assertEqual(calls, [], '计划在位的 skipped 视频维持跳过，不发起上传')
+
+
+class _TempVideoCaseMixin:
+    """每个视频独立目录 + 空 mp4 占位（压缩/探测前不读内容）。"""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.video = Path(self._tmp.name) / '1' / '1.mp4'
+        self.video.parent.mkdir()
+        self.video.write_bytes(b'x')
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+
+class TestSubtitleCompressFailureInterrupt(_TempVideoCaseMixin, unittest.TestCase):
+    """--replace-sub 单开：字幕分析源压缩失败 = 前置失约 → 硬中断（不退回原片）。"""
+
+    def test_single_replace_sub_compress_failure_raises(self):
+        def boom(src, out, **kw):
+            raise RuntimeError('ffmpeg encode failed')
+
+        with mock.patch.object(vt, 'compress_video_for_upload', boom), \
+                mock.patch.object(vt, 'detect_gpu_available', lambda: False), \
+                mock.patch.object(vt.lsu, 'probe_video_stream',
+                                  side_effect=RuntimeError('no probe')), \
+                contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(vt.ClientFatalError) as cm:
+                vt.process_video_pipeline(
+                    [self.video], ['en'], 'http://mock',
+                    stop_after_translation=True, replace_sub=True)
+        self.assertEqual(cm.exception.code, 'E_SUBTITLE')
+        self.assertIn('压缩失败', cm.exception.message)
+
+
+class TestEntryFatalErrorPrint(unittest.TestCase):
+    """三入口对 ClientFatalError 打印 `>>> ERROR: E_xxx | ...` 并非零退出。"""
+
+    def test_main_prints_error_code_and_exits_nonzero(self):
+        def boom(*a, **k):
+            raise vt.ClientFatalError('E_SUBTITLE', '字幕链前置失败（测试）')
+
+        buf = io.StringIO()
+        with mock.patch.object(vt, 'resolve_server',
+                               lambda local=False: 'http://mock'), \
+                mock.patch.object(vt, 'process_video_pipeline', boom), \
+                contextlib.redirect_stdout(buf):
+            with self.assertRaises(SystemExit) as se:
+                with tempfile.TemporaryDirectory() as tmp:
+                    video = Path(tmp) / '1' / '1.mp4'
+                    video.parent.mkdir()
+                    video.write_bytes(b'x')
+                    with mock.patch.object(sys, 'argv', ['vt', str(video)]):
+                        vt.main()
+        self.assertNotEqual(se.exception.code, 0)
+        self.assertIn('>>> ERROR: E_SUBTITLE', buf.getvalue())
+
+    def test_basic_entry_prints_error_code_and_exits_nonzero(self):
+        import video_translate_basic as vtb
+
+        def boom(*a, **k):
+            raise vt.ClientFatalError('E_SUBTITLE', '字幕链前置失败（测试）')
+
+        buf = io.StringIO()
+        with mock.patch.object(vtb, 'resolve_server',
+                               lambda local=False: 'http://mock'), \
+                mock.patch.object(vtb, 'process_video_pipeline', boom), \
+                contextlib.redirect_stdout(buf):
+            with self.assertRaises(SystemExit) as se:
+                with tempfile.TemporaryDirectory() as tmp:
+                    video = Path(tmp) / '1' / '1.mp4'
+                    video.parent.mkdir()
+                    video.write_bytes(b'x')
+                    with mock.patch.object(
+                            sys, 'argv', ['vtb', str(video)]):
+                        vtb.main()
+        self.assertNotEqual(se.exception.code, 0)
+        self.assertIn('>>> ERROR: E_SUBTITLE', buf.getvalue())
+
+    def test_batch_entry_prints_error_code_and_exits_nonzero(self):
+        import batch_video_translate as bvt
+
+        def boom(*a, **k):
+            raise vt.ClientFatalError('E_SUBTITLE', '字幕链前置失败（测试）')
+
+        buf = io.StringIO()
+        # batch 入口在 process_video_pipeline 内部用函数级 import，
+        # patch 掉模块属性即拦截调用并抛致命错误；resolve_server 也须打
+        # batch 自己的模块级名（避免真连调度器挂起）
+        with mock.patch.object(bvt, 'resolve_server',
+                               lambda local=False: 'http://mock'), \
+                mock.patch.object(vt, 'process_video_pipeline', boom), \
+                contextlib.redirect_stdout(buf):
+            with self.assertRaises(SystemExit) as se:
+                with tempfile.TemporaryDirectory() as tmp:
+                    video = Path(tmp) / '1' / '1.mp4'
+                    video.parent.mkdir()
+                    video.write_bytes(b'x')
+                    with mock.patch.object(sys, 'argv', ['batch', tmp]):
+                        bvt.main()
+        self.assertNotEqual(se.exception.code, 0)
+        self.assertIn('>>> ERROR: E_SUBTITLE', buf.getvalue())
+
+
+class TestSubtitleErrorDoc(unittest.TestCase):
+    """错误代码说明.md 收录 E_SUBTITLE 且写明零检出仍降级。"""
+
+    def test_doc_has_subtitle_code(self):
+        doc = (Path(__file__).resolve().parent.parent /
+               '错误代码说明.md').read_text(encoding='utf-8')
+        self.assertIn('`E_SUBTITLE`', doc)
+        self.assertIn('硬中断不降级', doc)
+        self.assertIn('零检出', doc)
 
 
 if __name__ == '__main__':
