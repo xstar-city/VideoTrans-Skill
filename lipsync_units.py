@@ -59,7 +59,9 @@ PLAN_META_FILENAME = 'lipsync-plan.meta.json'
 # v4：分析口径变更（声纹相对化：受理线废止、归属与自检只比相对，plan_version 3）。
 # v5：分析口径变更（声纹最近者归属：裁决=全部有样本身份纯 argmax、差距线与
 #     样本自检废止、直接归属删优势线，plan_version 4）。
-LIPSYNC_ANALYZER_VERSION = 5
+# v6：分析口径变更（说话判定音源统一分离人声轨 + 说话人脸证据口径记入计划
+#     `analysis.asd`；证据一份制，口型宪法原则 19）。
+LIPSYNC_ANALYZER_VERSION = 6
 
 # 口型服务工作帧率（交付统一 25fps）
 WORK_FPS = 25
@@ -216,8 +218,11 @@ def plan_staleness_reason(plan: dict | None, meta: dict | None,
                           windows_fp: str) -> str | None:
     """判定 plan 是否陈旧，返回原因文本；None = 可复用。
 
-    失效判据：分析口径版本变更 / 压缩视频内容变更 / 句窗结构变更 /
-    plan 本体或存档记录缺失损坏（存档未记录或非整数分析口径版本同判陈旧）。
+    失效判据（按序）：① 计划缺失或不可读；② 存档 sidecar 缺失或损坏；
+    ③ 存档未记录分析口径版本 / 记录值非整数（零兼容，旧存档与损坏存档一律重跑）；
+    ④ 分析口径版本与当前不符；⑤ 压缩视频内容变更；⑥ 句窗结构变更；
+    ⑦ 计划的说话人脸证据音源口径非分离人声轨（判据 7，管此后漂移；
+    03 §2 / 04 §2）。
     译文 / TTS 变更不触发（指纹不含文本）。
     """
     if plan is None:
@@ -240,14 +245,34 @@ def plan_staleness_reason(plan: dict | None, meta: dict | None,
         return '压缩视频内容变更'
     if meta.get('asr_windows_fingerprint') != windows_fp:
         return 'ASR 句窗结构变更'
+    audio_source = plan_asd_audio_source(plan)
+    if audio_source != 'vocals':
+        return (f'说话人脸证据音源口径不符：计划 {audio_source!r} → 当前 '
+                f'须为分离人声轨（vocals）')
     return None
+
+
+def plan_asd_audio_source(plan: dict | None) -> str | None:
+    """读计划记录的说话人脸证据音源口径（`analysis.asd.audio_source`）。
+
+    旧 plan 无 `asd` 字段 / 字段缺失返回 None（按非 vocals 处理，判陈旧）。
+    """
+    if not isinstance(plan, dict):
+        return None
+    analysis = plan.get('analysis')
+    if not isinstance(analysis, dict):
+        return None
+    asd = analysis.get('asd')
+    if not isinstance(asd, dict):
+        return None
+    source = asd.get('audio_source')
+    return source if isinstance(source, str) else None
 
 
 # ============================================================
 # 命名规则路径构建（客户端本地定义，沿用
 # build_lipsync_output_path 先例）
 # ============================================================
-
 def lipsync_dir(segments_dir: Path) -> Path:
     """语言无关口型工作目录：segments/lipsync/。"""
     return Path(segments_dir) / LIPSYNC_DIRNAME

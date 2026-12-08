@@ -3,11 +3,13 @@
 
 覆盖：
 - plan_staleness_reason 判据顺序与文案：分析口径版本（未记录 / 非整数 / 变更）
-  先于压缩视频 md5 与 ASR 句窗指纹；plan / meta 缺失口径。
+  先于压缩视频 md5 与 ASR 句窗指纹；plan / meta 缺失口径；判据 7
+  （plan.analysis.asd.audio_source：vocals 复用 / embedded 陈旧 / 缺字段陈旧）。
 - write_plan_meta 写出的 sidecar 键集与取值（analyzer_version == 当前口径版本，
   md5 == compute_file_md5）。
 - _lipsync_prepare_plan：fresh 复用（只刷新服务端 plan 副本、本地文件不动）；
-  版本变更 / 旧存档无版本 / force_reanalyze / md5 变更 / 句窗变更 → 重分析
+  版本变更 / 旧存档无版本 / force_reanalyze / md5 变更 / 句窗变更 /
+  证据音源口径漂移（embedded → 当前须 vocals）→ 重分析
   （上传压缩件、跑 analyze、删旧切片与片段、下载新 plan 与报告、写回带版本的
   meta）；旧切片删不掉 → RuntimeError 且 plan/meta 保持重分析前内容。
 - _run_lipsync_stage：分析 0 个驱动区间 → 警告（指向分析报告）并计失败；
@@ -46,7 +48,8 @@ _OK = {"status": "done", "return_code": 0}
 LOCAL_PLAN = {
     "plan_version": 4,
     "payload_fingerprint": "fp-local",
-    "analysis": {"n_total_frames": 50},
+    "analysis": {"n_total_frames": 50,
+                 "asd": {"audio_source": "vocals"}},
     "spans": [
         {"index": 0, "stems": ["0.510"], "t0": 0.0, "t1": 2.0, "n_frames": 50},
     ],
@@ -55,7 +58,8 @@ LOCAL_PLAN = {
 NEW_PLAN = {
     "plan_version": 4,
     "payload_fingerprint": "fp-remote-new",
-    "analysis": {"n_total_frames": 100},
+    "analysis": {"n_total_frames": 100,
+                 "asd": {"audio_source": "vocals"}},
     "spans": [
         {"index": 0, "stems": ["0.510"], "t0": 0.0, "t1": 2.0, "n_frames": 50},
         {"index": 1, "stems": ["3.000"], "t0": 3.0, "t1": 4.5, "n_frames": 38},
@@ -67,6 +71,18 @@ NEW_REPORT = "# 新分析报告：两段驱动区间\n"
 
 def _plan_bytes(plan: dict) -> bytes:
     return json.dumps(plan, ensure_ascii=False, indent=2).encode("utf-8")
+
+
+def _stale_embedded_plan() -> dict:
+    """音源口径为 embedded 的计划（判据 7 应判陈旧，供「证据口径漂移重分析」用例）。"""
+    return {
+        "plan_version": 4,
+        "payload_fingerprint": "fp-embedded",
+        "analysis": {"n_total_frames": 20,
+                     "asd": {"audio_source": "embedded"}},
+        "spans": [{"index": 0, "stems": ["0.510"], "t0": 0.0,
+                   "t1": 1.0, "n_frames": 25}],
+    }
 
 
 class _FakeClient:
@@ -110,9 +126,13 @@ class _StageFakeClient:
 class TestPlanStalenessReason(unittest.TestCase):
     """plan_staleness_reason：判据顺序与文案。"""
 
-    def _plan(self):
-        return {"plan_version": 4, "payload_fingerprint": "fp",
+    def _plan(self, asd_audio_source='vocals'):
+        """组最小 plan；asd_audio_source=None 表示 plan 无 analysis.asd 字段。"""
+        plan = {"plan_version": 4, "payload_fingerprint": "fp",
                 "analysis": {"n_total_frames": 50}, "spans": [{"index": 0}]}
+        if asd_audio_source is not None:
+            plan["analysis"]["asd"] = {"audio_source": asd_audio_source}
+        return plan
 
     def _meta(self, **overrides):
         meta = {
@@ -179,6 +199,34 @@ class TestPlanStalenessReason(unittest.TestCase):
             self._plan(), self._meta(analyzer_version=old), "md5-b", "fp-a")
         self.assertIn("分析口径版本变更", reason)
         self.assertNotIn("压缩视频内容变更", reason)
+
+    # ---- 判据 7：说话人脸证据音源口径（vocals / 非 vocals / 缺字段）--------
+
+    def test_asd_audio_source_vocals_fresh(self):
+        """计划记录音源 = 分离人声轨（vocals）：不触发陈旧。"""
+        self.assertIsNone(lsu.plan_staleness_reason(
+            self._plan("vocals"), self._meta(), "md5-a", "fp-a"))
+
+    def test_asd_audio_source_embedded_is_stale(self):
+        """计划记录音源 = 视频自带原声（embedded，独立调用产出）：判陈旧。"""
+        reason = lsu.plan_staleness_reason(
+            self._plan("embedded"), self._meta(), "md5-a", "fp-a")
+        self.assertIsNotNone(reason)
+        self.assertIn("说话人脸证据音源口径不符", reason)
+        self.assertIn("vocals", reason)
+
+    def test_asd_audio_source_missing_field_is_stale(self):
+        """旧 plan 无 analysis.asd 字段：按非 vocals 处理，判陈旧。"""
+        reason = lsu.plan_staleness_reason(
+            self._plan(None), self._meta(), "md5-a", "fp-a")
+        self.assertIsNotNone(reason)
+        self.assertIn("说话人脸证据音源口径不符", reason)
+
+    def test_asd_audio_source_checked_after_windows(self):
+        """判据顺序：句窗指纹先于判据 7（两者都不符时先报句窗）。"""
+        reason = lsu.plan_staleness_reason(
+            self._plan("embedded"), self._meta(), "md5-a", "fp-b")
+        self.assertEqual(reason, "ASR 句窗结构变更")
 
 
 class TestWritePlanMeta(unittest.TestCase):
@@ -352,6 +400,16 @@ class TestPreparePlan(_PlanFixture):
         self.assertIn("ASR 句窗结构变更", text)
         self.assertEqual(spans, NEW_PLAN["spans"])
 
+    def test_asd_audio_source_embedded_reanalyzes(self):
+        """判据 7：存档计划音源口径为 embedded（非分离人声轨）→ 重跑分析。"""
+        self.plan_file.write_bytes(_plan_bytes(_stale_embedded_plan()))
+        client, _plan, spans, text = self._prepare()
+        self.assertEqual(
+            self._runs(client),
+            [("run", "lipsync_stage.py", ["analyze", "1/1.mp4"])])
+        self.assertIn("说话人脸证据音源口径不符", text)
+        self.assertEqual(spans, NEW_PLAN["spans"])
+
     def test_undeletable_old_artifact_raises_and_keeps_archive(self):
         self._rewrite_meta(compressed_video_md5="deadbeef")
         meta_before = self.meta_file.read_bytes()
@@ -397,7 +455,9 @@ class TestStageNoDrivingSpans(unittest.TestCase):
                          use_gpu, *, force_reanalyze=False):
             force_calls.append(force_reanalyze)
             return ({"plan_version": 4, "payload_fingerprint": "fp",
-                     "analysis": {"n_total_frames": 1}, "spans": []}, [])
+                     "analysis": {"n_total_frames": 1,
+                                  "asd": {"audio_source": "vocals"}},
+                     "spans": []}, [])
 
         out = io.StringIO()
         with contextlib.redirect_stdout(out), \
