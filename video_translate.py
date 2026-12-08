@@ -1743,8 +1743,12 @@ def _subtitle_prepare_stage(video_data: dict[Path, dict],
                     subu.style_meta_path(segments_dir))
             except Exception as e:
                 print(f"  [警告] 风格元数据下载失败（贴字将降级）: {e}")
+            plan_saved, _ = subu.load_subtitle_plan(
+                subu.plan_path(segments_dir))
             subu.write_plan_meta(subu.plan_meta_path(segments_dir),
-                                 analyze_source)
+                                 analyze_source,
+                                 analyzer_fp=(plan_saved or {})
+                                 .get('analyzer_fp'))
             print(f"  字幕计划已保存: {plan_file}")
             effective[video_path] = True
         except KeyboardInterrupt:

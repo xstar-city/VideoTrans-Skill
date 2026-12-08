@@ -58,7 +58,7 @@ UNION_MANIFEST_FILENAME = 'union-manifest.json'
 
 # 字幕分析口径版本：analyze 链的坐标基准/分段规则等口径变更时递增；
 # sidecar 记录与当前不符即判计划陈旧（重跑 analyze）
-SUBTITLE_ANALYZER_VERSION = 1
+SUBTITLE_ANALYZER_VERSION = 2
 
 # τ_merge：并集区间合并的字幕间隙阈值（秒），与字幕分段阈值同值（拍板 D-7）
 UNION_MERGE_GAP_S = 1.0
@@ -184,12 +184,14 @@ def load_plan_meta(meta_file: Path) -> dict | None:
     return meta if isinstance(meta, dict) else None
 
 
-def write_plan_meta(meta_file: Path, compressed_video: Path) -> None:
-    """存档计划时写入陈旧判定 sidecar（压缩视频 md5 + 字幕分析口径版本）。"""
+def write_plan_meta(meta_file: Path, compressed_video: Path,
+                    analyzer_fp: str | None = None) -> None:
+    """存档计划时写入陈旧判定 sidecar（压缩视频 md5 + 分析口径版本 + 服务端口径戳）。"""
     meta = {
         'compressed_video': Path(compressed_video).name,
         'compressed_video_md5': lsu.compute_file_md5(Path(compressed_video)),
         'analyzer_version': SUBTITLE_ANALYZER_VERSION,
+        **({'analyzer_fp': analyzer_fp} if analyzer_fp else {}),
         'archived_at': datetime.now().isoformat(timespec='seconds'),
     }
     meta_file = Path(meta_file)
@@ -199,10 +201,11 @@ def write_plan_meta(meta_file: Path, compressed_video: Path) -> None:
 
 
 def plan_staleness_reason(plan: dict | None, meta: dict | None,
-                          compressed_md5: str | None) -> str | None:
+                          compressed_md5: str | None,
+                          current_analyzer_fp: str | None = None) -> str | None:
     """判定字幕计划是否陈旧，返回原因文本；None = 可复用。
 
-    失效判据：字幕分析口径版本变更 / 压缩视频内容变更 / 计划本体或存档
+    失效判据：字幕分析口径版本变更 / 服务端口径戳变更（传入 current_analyzer_fp 时）/ 压缩视频内容变更 / 计划本体或存档
     记录缺失损坏（存档未记录或非整数分析口径版本同判陈旧）。
     译文 / TTS 变更不触发（指纹不含译制产物）。
     """
@@ -221,6 +224,11 @@ def plan_staleness_reason(plan: dict | None, meta: dict | None,
     if archived_version != SUBTITLE_ANALYZER_VERSION:
         return (f'分析口径版本变更：存档 {archived_version} → 当前 '
                 f'{SUBTITLE_ANALYZER_VERSION}')
+    archived_fp = meta.get('analyzer_fp')
+    if current_analyzer_fp and archived_fp \
+            and archived_fp != current_analyzer_fp:
+        return (f'服务端分析口径变更：存档 {archived_fp} → 现行 '
+                f'{current_analyzer_fp}')
     if compressed_md5 is not None and \
             meta.get('compressed_video_md5') != compressed_md5:
         return '压缩视频内容变更'
