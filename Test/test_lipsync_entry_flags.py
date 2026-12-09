@@ -19,7 +19,7 @@
   原样透传给 process_video_pipeline 的 kwargs（带/不带开关两种情形）；kwargs
   中不存在 lipsync_full_rerun / lipsync_full_res。
 - Step 4 组装面：process_video_pipeline 以空视频列表离线跑，断言
-  --lipsync-reanalyze / --lipsync-clear-cache 进入 _run_lipsync_stage 的 kwargs。
+  --lipsync-reanalyze / --lipsync-clear-cache 进入 _run_lipsync_parallel 的 kwargs。
 - 上传路径面：_need_compressed_upload 真值表——-v / --lipsync /
   --replace-sub 任一开启即压缩上传。
 - 字幕替换开关面：三管线入口暴露 -r / --replace-sub / --no-replace-sub
@@ -388,7 +388,7 @@ class TestFlagPassthrough(unittest.TestCase):
 
 
 class TestStep4Kwargs(unittest.TestCase):
-    """Step 4 把口型开关放进 _run_lipsync_stage 的 kwargs（单一路线，无分流）。
+    """Step 4 把口型开关放进 _run_lipsync_parallel 的 kwargs（单一路线，无分流）。
 
     以空视频列表跑 process_video_pipeline：Step 1~3 无副作用，Step 4 调用被
     替身捕获；打桩 detect_gpu_available 避免探测环境。
@@ -405,7 +405,7 @@ class TestStep4Kwargs(unittest.TestCase):
             mock.patch.object(
                 video_translate, "detect_gpu_available", lambda: False),
             mock.patch.object(
-                video_translate, "_run_lipsync_stage", fake_stage),
+                video_translate, "_run_lipsync_parallel", fake_stage),
         ):
             video_translate.process_video_pipeline(
                 [], ["en"], "http://mock", lipsync=True, **kwargs)

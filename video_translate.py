@@ -24,6 +24,11 @@
                   （--replace-sub 同开且字幕计划有效时走并集容器：切容器→
                   容器级擦除→逐容器逐语言生成→装配；否则现行 span 路径）
 
+    并行编排（用户 2026-12-09 拍板）：Step 2 完成后，Step 3 成片烧录（本地
+    CPU 旁路）与 Step 4 口型分析（远程 GPU 串行队列）并行墙钟交错，产物与
+    串行版等价；详见 process_video_pipeline / _run_lipsync_parallel 与
+    服务端/Docs/后期链并行编排说明.md。远程阶段仍严格串行（服务端 409 一对一）。
+
 依赖：
     - ffmpeg / ffprobe 在 PATH 中可用
     - requests（audio_translate.py 依赖）
@@ -44,6 +49,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 
@@ -112,6 +118,62 @@ def _format_duration(seconds: float) -> str:
     hours, remainder = divmod(total_seconds, 3600)
     minutes, secs = divmod(remainder, 60)
     return f"{hours:02d}:{minutes:02d}:{secs:02d}"
+
+
+# ============================================================
+# 后期链并行协调（Step 3 成片烧录与 Step 4 口型分析/字幕擦除重叠）
+# ============================================================
+# 用户 2026-12-09 拍板：Step 2 完成后，本地 CPU 旁路（Step 3 mux 烧录 +
+# 字幕段本地切分/装配）与远程 GPU 串行队列（口型分析 → 字幕擦除 → 逐 span
+# 生成）并行墙钟交错，产物与串行版逐字节等价，总墙钟缩短≈重叠量。远程阶段
+# 仍严格串行（服务端 max_concurrent_tasks=1，第二并发 409 天然充当 GPU 队列）。
+
+# 分支执行成功返回本占位常量；失败返回 _BranchError（见下）——
+# KeyboardInterrupt 除外，一律交 future 原样上抛（取消链路不在此层改写）。
+_BRANCH_OK = None
+
+
+class _BranchError:
+    """并行分支失败的聚合载体：保留原异常与堆栈串，供主线程在 join 后
+    按原失败语义（警告并继续 / ClientFatalError 硬中断 / 其它上抛）统一处置。
+
+    在工作线程里不裸抛非取消异常——异常只停在裸 future 里会被静默丢弃，
+    等价于「分支失败被误判成功」，违反「失败不静默」纪律。故非取消异常
+    全部收回本对象，主线程 join 时按 except 原来的分支顺序重放语义。
+    """
+
+    __slots__ = ("exc", "traceback_text")
+
+    def __init__(self, exc: BaseException, traceback_text: str):
+        self.exc = exc
+        self.traceback_text = traceback_text
+
+    def __repr__(self) -> str:  # 日志友好
+        return f"_BranchError({type(self.exc).__name__}: {self.exc})"
+
+
+def _run_branch_capturing(body):
+    """在线程里跑 body()，把结果归一为 None / _BranchError。
+
+    KeyboardInterrupt 不在本层吞：交 ThreadPoolExecutor 的 future 原样上抛，
+    主线程 _join_branch 时即按取消链路处理（本地 ffmpeg 子进程随进程退出
+    终止、远程取消由阶段内部 _wait_remote_task / _run_remote_script 的
+    Ctrl+C 处理器补发）。
+    """
+    import traceback as _tb
+    try:
+        body()
+        return _BRANCH_OK
+    except KeyboardInterrupt:
+        raise
+    except BaseException as e:  # noqa: BLE001 - 收全部非取消异常，join 后重放
+        return _BranchError(e, _tb.format_exc())
+
+
+def _join_branch(future):
+    """等待单个并行分支结束并归一结果：成功/失败返回 None / _BranchError；
+    KeyboardInterrupt 原样上抛。"""
+    return future.result()
 
 
 # ============================================================
@@ -470,6 +532,52 @@ def _lipsync_generate_span(client, task_id: str, dest_dir: str, span: dict,
             print(f"  [警告] 服务端临时文件删除失败: {e}")
 
 
+def _span_slice_stale(hd_slice: Path, span: dict, video_path: Path,
+                      target_wh: tuple[int, int]) -> bool:
+    """HD 切片是否需重切：缺失 / 旧于原片 / 分辨率不符 / 帧数 != plan 声明。
+
+    帧账契约要求 HD 切片帧数 == span 声明的 n_frames（与口型片段缓存判据
+    一致），防不合规旧切片被复用、绕过 cut_hd_slice 的补帧复核。探测失败/
+    帧数读不出视同不符重切。
+    """
+    if not hd_slice.exists() or hd_slice.stat().st_mtime < video_path.stat().st_mtime:
+        return True
+    try:
+        hd_info = lsu.probe_video_stream(hd_slice)
+        dims_ok = (hd_info['width'], hd_info['height']) == target_wh
+        if hd_info['nb_frames'] > 0:
+            frames = hd_info['nb_frames']
+        else:
+            frames = lsu.count_video_frames(hd_slice)
+        return not (dims_ok and frames == span["n_frames"])
+    except Exception:
+        return True
+
+
+def _span_clip_fresh(clip: Path, hd_slice: Path, tts_files: list[Path],
+                     span: dict, target_wh: tuple[int, int]) -> bool:
+    """片段级幂等：片段存在且新于 HD 切片与该 span 全部 TTS 分句、实际帧数
+    与 plan 声明一致且分辨率 == 交付分辨率（防半截/损坏/异分辨率缓存被
+    mtime 误判）即可跳过；探测失败视为不新鲜。"""
+    if not (clip.exists() and hd_slice.exists()):
+        return False
+    if not (tts_files and all(t.exists() for t in tts_files)):
+        return False
+    if not (clip.stat().st_mtime > hd_slice.stat().st_mtime and
+            clip.stat().st_mtime > max(t.stat().st_mtime for t in tts_files)):
+        return False
+    try:
+        clip_info = lsu.probe_video_stream(clip)
+        if clip_info['nb_frames'] > 0:
+            frames = clip_info['nb_frames']
+        else:
+            frames = lsu.count_video_frames(clip)
+        dims_ok = (clip_info['width'], clip_info['height']) == target_wh
+        return frames == span["n_frames"] and dims_ok
+    except Exception:
+        return False
+
+
 def _lipsync_process_language(client, task_id: str, dest_dir: str,
                               video_path: Path, segments_dir: Path,
                               plan: dict, spans: list[dict], code: str,
@@ -499,94 +607,152 @@ def _lipsync_process_language(client, task_id: str, dest_dir: str,
         orig_dims = None
     slice_scale_wh = target_wh if orig_dims != target_wh else None
 
-    for span in spans:
-        idx = span["index"]
-        hd_slice = lsu.hd_slice_path(segments_dir, video_path.stem, idx)
-        clip = lsu.span_clip_path(segments_dir, lang_dir_name, out_video.stem, idx)
-        tts_files = [lang_segments / f"{s}.mp3" for s in span["stems"]]
+    def _cut_span_slice(span: dict, hd_slice: Path) -> None:
+        """按需切 HD 片段（先按 staleness 判据判定是否需要）。"""
+        if _span_slice_stale(hd_slice, span, video_path, target_wh):
+            print(f"  切 HD 片段 {hd_slice.name}"
+                  f"（{span['n_frames']} 帧钉死）...")
+            lsu.cut_hd_slice(video_path, span["t0"], span["n_frames"],
+                             hd_slice, scale_wh=slice_scale_wh)
 
-        # 片段级幂等：片段新于其 HD 切片与该 span 全部 TTS
-        # 分句、且实际帧数与 plan 声明一致且分辨率 == 交付分辨率
-        # （防半截/损坏/异分辨率缓存被 mtime 误判）即跳过；
-        # 缺失/过期/帧数或分辨率不符 → 重做
-        if clip.exists() and hd_slice.exists():
-            if tts_files and all(t.exists() for t in tts_files) and \
-                    clip.stat().st_mtime > hd_slice.stat().st_mtime and \
-                    clip.stat().st_mtime > max(t.stat().st_mtime for t in tts_files):
-                try:
-                    clip_info = lsu.probe_video_stream(clip)
-                    if clip_info['nb_frames'] > 0:
-                        frames = clip_info['nb_frames']
-                    else:
-                        frames = lsu.count_video_frames(clip)
-                    dims_ok = (clip_info['width'],
-                               clip_info['height']) == target_wh
-                    frames_ok = frames == span["n_frames"] and dims_ok
-                except Exception:
-                    frames_ok = False  # 探测失败（文件损坏等）视为缺失重做
-                if frames_ok:
-                    skipped_n += 1
-                    covered.append((span, clip))
-                    continue
-                print(f"  [提示] 缓存片段帧数/分辨率与 plan/交付分辨率不符，"
-                      f"重新生成: {clip.name}")
+    def _slice_needed(next_span: dict, next_clip: Path,
+                      next_tts: list[Path]) -> bool:
+        """下一个 span 是否「会进非跳过路径且切片需切」——仅此时值得预切。
 
-        for attempt in (1, 2):  # 失败重试一次
+        若其片段在幂等闸会被跳过（_span_clip_fresh），或切片本就新鲜
+        （_span_slice_stale 为假），预切无意义（前者还会扰动幂等 mtime 判定），
+        直接跳过。
+        """
+        next_hd = lsu.hd_slice_path(
+            segments_dir, video_path.stem, next_span["index"])
+        if _span_clip_fresh(next_clip, next_hd, next_tts, next_span, target_wh):
+            return False
+        return _span_slice_stale(next_hd, next_span, video_path, target_wh)
+
+    # 重叠点 3：span 流水线化——span N 在远程 generate（阻塞 GPU）时，本地
+    # 用独立单线程工作池预切 span N+1 的 HD 切片，与远程期墙钟重叠。首个
+    # span 的切片仍先行（进 generate 前同步切）；此后每个 span 进 generate 前
+    # 先登记 N+1 的预切、generate 返回后 join 预切结果再用。预切失败只告警，
+    # 该 span 进自身循环时按原 staleness 判据重切（失败不静默、不错跳）。
+    prefetch_pool = ThreadPoolExecutor(max_workers=1,
+                                       thread_name_prefix="span-prefetch")
+    prefetch_future = None
+
+    def _join_prefetch() -> None:
+        """等待在飞行的预切结束（吞掉其异常——预切失败由后续按需重切兜底）。"""
+        nonlocal prefetch_future
+        if prefetch_future is not None:
             try:
-                # 切片缓存判据：缺失 / 旧于原片 / 分辨率不符 / 帧数 != plan
-                # 声明，任一不满足即 stale 重切。帧账契约要求 HD 切片帧数 ==
-                # span 声明的 n_frames（与口型片段缓存判据一致），防不合规旧
-                # 切片被复用、绕过 cut_hd_slice 的补帧复核。
-                slice_stale = not hd_slice.exists() or \
-                    hd_slice.stat().st_mtime < video_path.stat().st_mtime
-                if not slice_stale:
-                    try:
-                        hd_info = lsu.probe_video_stream(hd_slice)
-                        dims_ok = \
-                            (hd_info['width'], hd_info['height']) == target_wh
-                        if hd_info['nb_frames'] > 0:
-                            frames = hd_info['nb_frames']
-                        else:
-                            frames = lsu.count_video_frames(hd_slice)
-                        slice_stale = not (dims_ok and
-                                           frames == span["n_frames"])
-                    except Exception:
-                        slice_stale = True  # 探测失败/帧数读不出视同不符重切
-                if slice_stale:
-                    print(f"  切 HD 片段 {hd_slice.name}"
-                          f"（{span['n_frames']} 帧钉死）...")
-                    lsu.cut_hd_slice(video_path, span["t0"], span["n_frames"],
-                                     hd_slice, scale_wh=slice_scale_wh)
-                if attempt == 2:
-                    print(f"  [重试] span{idx:02d} 第 2 次尝试...")
-                _lipsync_generate_span(
-                    client, task_id, dest_dir, span, lang_dir_name, hd_slice,
-                    clip, tts_files, keep_server_files=keep_server_files)
-                gen += 1
-                covered.append((span, clip))
-                break
+                prefetch_future.result()
             except KeyboardInterrupt:
                 raise
             except Exception as e:
-                if attempt == 2:
-                    print(f"[警告] 口型片段失败 span{idx:02d}（{e}）"
-                          f"——装配时保留原画面")
-                    failed_n += 1
-                    if not keep_server_files:
-                        # 失败路径先尽力下载生成报告（显式失败必须可见，
-                        # 拒因只在报告里）：下载成功才允许清理远端
-                        # 报告，未下载到则保留
-                        report_ok = _lipsync_try_download(
-                            client, task_id,
-                            _lipsync_remote_rel(
-                                dest_dir, lang_dir_name, lsu.LIPSYNC_DIRNAME,
-                                clip.name + ".report.md"),
-                            lsu.span_report_path(clip))
-                        _lipsync_cleanup_server_span(
-                            client, task_id, dest_dir, lang_dir_name, hd_slice,
-                            clip, keep_report=not report_ok)
-                else:
-                    print(f"  [提示] span{idx:02d} 第 1 次尝试失败（{e}），重试一次")
+                print(f"  [提示] 预切 HD 片段失败（本 span 将按需重切）: {e}")
+            prefetch_future = None
+
+    def _schedule_prefetch(next_span: dict, next_clip: Path,
+                           next_tts: list[Path]) -> None:
+        """登记下一个 span 的切片预切（若确有需要）；清掉上一轮残留。"""
+        nonlocal prefetch_future
+        _join_prefetch()
+        if not _slice_needed(next_span, next_clip, next_tts):
+            return
+        next_hd = lsu.hd_slice_path(
+            segments_dir, video_path.stem, next_span["index"])
+
+        def _do_cut():
+            if _span_slice_stale(next_hd, next_span, video_path, target_wh):
+                print(f"  [预切] HD 片段 {next_hd.name} 与远程生成并行...")
+                lsu.cut_hd_slice(video_path, next_span["t0"],
+                                 next_span["n_frames"], next_hd,
+                                 scale_wh=slice_scale_wh)
+
+        prefetch_future = prefetch_pool.submit(_do_cut)
+
+    try:
+        for pos, span in enumerate(spans):
+            idx = span["index"]
+            hd_slice = lsu.hd_slice_path(segments_dir, video_path.stem, idx)
+            clip = lsu.span_clip_path(segments_dir, lang_dir_name, out_video.stem, idx)
+            tts_files = [lang_segments / f"{s}.mp3" for s in span["stems"]]
+
+            # 本 span 若用得上自己的切片，先确保预切（上一轮为它登记的）已
+            # 落地；随即把在飞行预切收掉，再判定幂等（用最终切片状态）。
+            _join_prefetch()
+
+            # 片段级幂等：片段新于其 HD 切片与该 span 全部 TTS 分句、且实际
+            # 帧数与 plan 声明一致且分辨率 == 交付分辨率即跳过；缺失/过期/
+            # 帧数或分辨率不符 → 重做（判据见 _span_clip_fresh）
+            if _span_clip_fresh(clip, hd_slice, tts_files, span, target_wh):
+                skipped_n += 1
+                covered.append((span, clip))
+                # 幂等跳过、不进远程生成：登记下一个 span 的预切（无重叠可蹭，
+                # 但预切本身仍减少后续等待；如无需预切则内部直接返回）
+                if pos + 1 < len(spans):
+                    nxt = spans[pos + 1]
+                    _schedule_prefetch(
+                        nxt,
+                        lsu.span_clip_path(segments_dir, lang_dir_name,
+                                           out_video.stem, nxt["index"]),
+                        [lang_segments / f"{s}.mp3" for s in nxt["stems"]])
+                continue
+            if clip.exists() and hd_slice.exists():
+                print(f"  [提示] 缓存片段帧数/分辨率与 plan/交付分辨率不符，"
+                      f"重新生成: {clip.name}")
+
+            for attempt in (1, 2):  # 失败重试一次
+                try:
+                    _cut_span_slice(span, hd_slice)
+                    if attempt == 2:
+                        print(f"  [重试] span{idx:02d} 第 2 次尝试...")
+                    # 重叠点 3：进远程 generate 前登记下一个 span 的预切——
+                    # generate 阻塞在 GPU 期时，预切线程在本机并行切下一个切片
+                    if pos + 1 < len(spans) and attempt == 1:
+                        nxt = spans[pos + 1]
+                        _schedule_prefetch(
+                            nxt,
+                            lsu.span_clip_path(segments_dir, lang_dir_name,
+                                               out_video.stem, nxt["index"]),
+                            [lang_segments / f"{s}.mp3" for s in nxt["stems"]])
+                    _lipsync_generate_span(
+                        client, task_id, dest_dir, span, lang_dir_name, hd_slice,
+                        clip, tts_files, keep_server_files=keep_server_files)
+                    gen += 1
+                    covered.append((span, clip))
+                    # generate 结束，join 本轮预切（下一个 span 用的切片落地）
+                    _join_prefetch()
+                    break
+                except KeyboardInterrupt:
+                    raise
+                except Exception as e:
+                    if attempt == 2:
+                        print(f"[警告] 口型片段失败 span{idx:02d}（{e}）"
+                              f"——装配时保留原画面")
+                        failed_n += 1
+                        if not keep_server_files:
+                            # 失败路径先尽力下载生成报告（显式失败必须可见，
+                            # 拒因只在报告里）：下载成功才允许清理远端
+                            # 报告，未下载到则保留
+                            report_ok = _lipsync_try_download(
+                                client, task_id,
+                                _lipsync_remote_rel(
+                                    dest_dir, lang_dir_name, lsu.LIPSYNC_DIRNAME,
+                                    clip.name + ".report.md"),
+                                lsu.span_report_path(clip))
+                            _lipsync_cleanup_server_span(
+                                client, task_id, dest_dir, lang_dir_name,
+                                hd_slice, clip, keep_report=not report_ok)
+                    else:
+                        print(f"  [提示] span{idx:02d} 第 1 次尝试失败（{e}），重试一次")
+    except KeyboardInterrupt:
+        raise
+    finally:
+        # 收尾：任何退出路径（正常/异常/Ctrl+C）都收掉在飞行预切，避免线程
+        # 残留跑本地 ffmpeg。取消时本地 ffmpeg 子进程随进程中断终止。
+        try:
+            prefetch_pool.shutdown(wait=True)
+        except KeyboardInterrupt:
+            pass
 
     # ── 4c 装配（客户端装配，音轨永不拼接）─────────
     if not covered:
@@ -1413,36 +1579,36 @@ def _lipsync_process_language_union(
     return gen, skipped_n, failed_n + 1
 
 
-def _run_lipsync_stage(
+def _print_lipsync_summary(succeeded: list[str],
+                           failures: list[tuple[str, str]],
+                           skipped: int) -> None:
+    """口型对齐阶段汇总（成功/跳过/失败 + 失败明细）。"""
+    print(f"--- 口型对齐汇总: 成功 {len(succeeded)} / 跳过 {skipped} / "
+          f"失败 {len(failures)} ---")
+    for name, reason in failures:
+        print(f"  失败: {name} —— {reason}")
+
+
+def _lipsync_analyze(
     video_data: dict[Path, dict],
     skipped_videos: list[Path],
     target_codes: list[str],
     server_url: str,
     *,
     task_id_dir: Path | None = None,
-    keep_server_files: bool = False,
-    lipsync_clear_cache: bool = False,
     lipsync_reanalyze: bool = False,
-    replace_sub: bool = False,
-    logo_png: Path | None = None,
-    logo_corner: str = "auto",
-    logo_hold: float = 60.0,
-    logo_fade: float = 1.0,
-    logo_rest: float = 2.0,
-    logo_pop: bool = True,
     use_gpu: bool = False,
-) -> None:
-    """Step 4：两阶段口型对齐编排。
+) -> tuple[list[dict], list[tuple[str, str]], int]:
+    """Step 4a：逐视频归属计划就绪（GPU 分析串行，语言无关）。
 
-    4a 分析（语言无关，一次/任务）→ 4b 逐 span 逐语言生成（GPU 串行）→
-    4c 客户端装配。lipsync_reanalyze=True 时 4a 跳过计划复用判定强制重分析。
-    replace_sub=True 且字幕计划有效非空时走双开并集路径（字幕段∪口型窗
-    容器进出：切容器→容器级擦除→逐容器逐语言生成→三段式装配）；字幕计划
-    零检出/帧域闸异常时告警退化为现行 span 精确路径（纯口型路径零改动）；
-    字幕计划缺失/陈旧 → 抛 ClientFatalError 硬中断（显式 --replace-sub 失约
-    不降级，2026-12-08 拍板）。其余失败一律「警告并继续」（翻译成片照常
-    交付），结束时打印成功/跳过/失败汇总；Ctrl+C 例外：通知服务端取消后
-    原样上抛（由外层统一走 130 退出链路）。
+    只做分析——不依赖翻译成片 out_video（只需要压缩视频 + ASR 句窗），
+    故可与 Step 3 成片烧录（本地 CPU 旁路）并行墙钟交错。返回
+    (prepared, failures, skipped)：
+      prepared = [{'video_path','task_id','dest_dir','segments_dir','label',
+                   'plan','spans','target_wh','orig_dims'}]
+      failures / skipped = 4a 已处置的失败与跳过记录，供最终汇总合流。
+    4a 逐视频失败一律「警告并继续」（RuntimeError 在此消化，不上抛）；
+    ClientFatalError 不由本阶段产生；KeyboardInterrupt 原样上抛（取消链路）。
     """
     from audio_translate import _compute_dest_dir, _load_task_id
     from remote_client import RemoteScriptClient
@@ -1450,9 +1616,8 @@ def _run_lipsync_stage(
     all_entries = list(video_data.items()) + [
         (v, {"upload": v.with_suffix(".mp3")}) for v in skipped_videos
     ]
-
     client = RemoteScriptClient(server_url)
-    succeeded: list[str] = []
+    prepared: list[dict] = []
     failures: list[tuple[str, str]] = []
     skipped = 0
 
@@ -1511,6 +1676,62 @@ def _run_lipsync_stage(
             failures.append((label, f"分析未得到驱动区间，口型阶段未执行"
                                     f"（见 {report_rel}）"))
             continue
+
+        prepared.append({
+            'video_path': video_path,
+            'task_id': task_id,
+            'dest_dir': dest_dir,
+            'segments_dir': segments_dir,
+            'label': label,
+            'plan': plan,
+            'spans': spans,
+            'target_wh': target_wh,
+            'orig_dims': orig_dims,
+        })
+    return prepared, failures, skipped
+
+
+def _lipsync_generate(
+    prepared: list[dict],
+    target_codes: list[str],
+    server_url: str,
+    *,
+    keep_server_files: bool = False,
+    lipsync_clear_cache: bool = False,
+    replace_sub: bool = False,
+    logo_png: Path | None = None,
+    logo_corner: str = "auto",
+    logo_hold: float = 60.0,
+    logo_fade: float = 1.0,
+    logo_rest: float = 2.0,
+    logo_pop: bool = True,
+    use_gpu: bool = False,
+    failures: list[tuple[str, str]] | None = None,
+    skipped: int = 0,
+) -> tuple[list[str], list[tuple[str, str]], int]:
+    """Step 4b/4c：对已就绪计划的视频逐语言生成与装配（GPU 串行 + 本地切/装配）。
+
+    需翻译成片 out_video 与 final.mp3 就绪（Step 3 成片烧录完成后才可调）。
+    承接 4a 的 failures/skipped 并打印合流汇总。双开并集的字幕链前置失约
+    （ClientFatalError）原样上抛；其余失败「警告并继续」。返回
+    (succeeded, failures, skipped)。
+    """
+    from remote_client import RemoteScriptClient
+
+    client = RemoteScriptClient(server_url)
+    failures = list(failures) if failures else []
+    succeeded: list[str] = []
+
+    for prep in prepared:
+        video_path = prep['video_path']
+        task_id = prep['task_id']
+        dest_dir = prep['dest_dir']
+        segments_dir = prep['segments_dir']
+        label = prep['label']
+        plan = prep['plan']
+        spans = prep['spans']
+        target_wh = prep['target_wh']
+        orig_dims = prep['orig_dims']
 
         # 手动全量重做出口：删全部切片/片段/装配产物强制重做
         # （plan 合法则复用，不重跑分析）
@@ -1622,10 +1843,56 @@ def _run_lipsync_stage(
         if union_ctx is not None and not keep_server_files:
             _union_cleanup_server(client, task_id, union_ctx)
 
-    print(f"--- 口型对齐汇总: 成功 {len(succeeded)} / 跳过 {skipped} / "
-          f"失败 {len(failures)} ---")
-    for name, reason in failures:
-        print(f"  失败: {name} —— {reason}")
+    _print_lipsync_summary(succeeded, failures, skipped)
+    return succeeded, failures, skipped
+
+
+def _run_lipsync_stage(
+    video_data: dict[Path, dict],
+    skipped_videos: list[Path],
+    target_codes: list[str],
+    server_url: str,
+    *,
+    task_id_dir: Path | None = None,
+    keep_server_files: bool = False,
+    lipsync_clear_cache: bool = False,
+    lipsync_reanalyze: bool = False,
+    replace_sub: bool = False,
+    logo_png: Path | None = None,
+    logo_corner: str = "auto",
+    logo_hold: float = 60.0,
+    logo_fade: float = 1.0,
+    logo_rest: float = 2.0,
+    logo_pop: bool = True,
+    use_gpu: bool = False,
+) -> None:
+    """Step 4：两阶段口型对齐编排（串行组合入口）。
+
+    4a 分析（语言无关，一次/任务）→ 4b 逐 span 逐语言生成（GPU 串行）→
+    4c 客户端装配。lipsync_reanalyze=True 时 4a 跳过计划复用判定强制重分析。
+    replace_sub=True 且字幕计划有效非空时走双开并集路径（字幕段∪口型窗
+    容器进出：切容器→容器级擦除→逐容器逐语言生成→三段式装配）；字幕计划
+    零检出/帧域闸异常时告警退化为现行 span 精确路径；字幕计划缺失/陈旧 →
+    抛 ClientFatalError 硬中断（显式 --replace-sub 失约不降级，2026-12-08
+    拍板）。其余失败一律「警告并继续」，结束时打印成功/跳过/失败汇总；
+    Ctrl+C 例外：通知服务端取消后原样上抛（外层走 130 退出链路）。
+
+    本函数 = _lipsync_analyze + _lipsync_generate 的串行组合，供
+    cloud_lipsync_runner 等独立消费方与既有测试复用；process_video_pipeline
+    在 --lipsync 并行形态下直接调这两个阶段，以让分析（GPU）与 Step 3 成片
+    烧录（CPU 旁路）重叠。
+    """
+    prepared, failures, skipped = _lipsync_analyze(
+        video_data, skipped_videos, target_codes, server_url,
+        task_id_dir=task_id_dir, lipsync_reanalyze=lipsync_reanalyze,
+        use_gpu=use_gpu)
+    _lipsync_generate(
+        prepared, target_codes, server_url,
+        keep_server_files=keep_server_files,
+        lipsync_clear_cache=lipsync_clear_cache, replace_sub=replace_sub,
+        logo_png=logo_png, logo_corner=logo_corner, logo_hold=logo_hold,
+        logo_fade=logo_fade, logo_rest=logo_rest, logo_pop=logo_pop,
+        use_gpu=use_gpu, failures=failures, skipped=skipped)
 
 
 def _archive_task_after_pipeline(
@@ -2257,280 +2524,396 @@ def _run_subtitle_stage(
     failures: list[tuple[str, str]] = []
     skipped = 0
 
-    for video_path, _data in all_entries:
-        task_id = _load_task_id(video_path, task_id_dir=task_id_dir)
-        if not task_id:
-            print(f"[警告] 未找到 task_id，跳过字幕替换: {video_path.name}")
-            skipped += 1
-            continue
-        dest_dir = _compute_dest_dir(video_path)
-        segments_dir = build_segments_dir(video_path)
-        label = video_path.name
-        sub_plan_file = subu.plan_path(segments_dir)
-        sub_plan, plan_err = subu.load_subtitle_plan(sub_plan_file)
-        if sub_plan is None:
-            # 失约（计划缺失/不可读）→ 硬中断，不跳过（显式 --replace-sub）
-            _raise_subtitle_contract_error(
-                f"字幕计划不可用（{plan_err}），跳过即替换原字幕不生效: {label}")
-        segments = sub_plan.get('segments') or []
-        if not segments:
-            # 零检出 = 内容事实（视频本无烧录字幕），非失约，维持降级跳过
-            print(f"[提示] 字幕计划零检出（空 segments），跳过字幕替换: {label}")
-            skipped += 1
-            continue
-        stale = subu.plan_staleness_reason(
-            sub_plan, subu.load_plan_meta(subu.plan_meta_path(segments_dir)),
-            None)
-        if stale is not None:
-            # 计划陈旧 = 前置失约（分析未按当前口径产出）→ 硬中断
-            _raise_subtitle_contract_error(
-                f"字幕计划陈旧（{stale}），跳过即替换原字幕不生效: {label}")
+    # 重叠点 2：字幕段本地切分（CPU）与远程字幕擦除（GPU 串行）重叠。
+    # 同一视频的擦除需要其段切片先上传（cut→upload→erase），无法自重叠；
+    # 真正的重叠在跨视频：当前视频的远程擦除在飞时，本地单线程预切下一个
+    # 视频的字幕段。预切是纯本地 ffmpeg（subu.cut_segment_clips 无网络/无
+    # GPU），失败仅告警、由下一个视频进入主循环时按原副判据重切（失败不静默、
+    # 不降级）。已切结果按 video_path 缓存，避免预切与主循环重复切同一批。
+    prefetch_pool = ThreadPoolExecutor(max_workers=1,
+                                       thread_name_prefix="subtitle-cut")
+    cut_cache: dict[Path, list[Path]] = {}
+    precut_future: dict | None = None  # {video_path, future}
 
-        # 基底裁定：纯单开=原片；-v 同开=Step 1 压缩件（压缩失败回退原片）
-        compressed = build_compressed_upload_path(video_path)
-        base_video = (compressed
-                      if (enable_visual_diarization and compressed.is_file())
-                      else video_path)
+    def _resolve_cut_inputs(entry_video: Path):
+        """解析某视频「可安全预切」的切分输入（base_video / sub_plan / fps /
+        segments_dir）；任何前置不满足（缺 task/计划不可读/零检出/陈旧/基底
+        探测失败/帧域不符/帧率非法/成片已就绪）→ 返回 None（预切跳过，由主
+        循环进入该视频时按原硬中断/跳过语义正式处置）。不抛致命错误——预切
+        阶段不做 ClientFatalError 判定，避免在后台线程抛硬中断。"""
+        seg_dir = build_segments_dir(entry_video)
+        plan_file = subu.plan_path(seg_dir)
+        s_plan, _err = subu.load_subtitle_plan(plan_file)
+        if s_plan is None or not (s_plan.get('segments') or []):
+            return None
+        if subu.plan_staleness_reason(
+                s_plan, subu.load_plan_meta(subu.plan_meta_path(seg_dir)),
+                None) is not None:
+            return None
+        comp = build_compressed_upload_path(entry_video)
+        s_base = (comp if (enable_visual_diarization and comp.is_file())
+                  else entry_video)
         try:
-            base_info = lsu.probe_video_stream(base_video)
-        except Exception as e:
-            print(f"[警告] 基底视频探测失败，跳过字幕替换 {label}: {e}")
-            skipped += 1
-            continue
-
-        # 帧率域闸：字幕 plan 在分析件（Step 1 压缩件）帧域生成。纯单开以
-        # 原片作基底仅当帧率域匹配；不匹配（NTSC 29.97 源被取整压缩成
-        # 30fps 网格后 plan=30、原片=29.97，帧号换算随时长渐进漂移）→ 基底
-        # 回退压缩件（域恒匹配，720p 交付）；压缩件也缺/不符 → 跳过该视频
-        # （不错位出片，翻译照常）。analyze_fps 缺失按不匹配处理（防御）。
+            s_info = lsu.probe_video_stream(s_base)
+        except Exception:
+            return None
         try:
-            analyze_fps = float(sub_plan.get('analyze_fps') or 0)
+            s_fps = float(s_info['fps'] or 0)
         except (TypeError, ValueError):
-            analyze_fps = 0.0
-
-        def _fps_domain_ok(info: dict) -> bool:
-            # 容差只吸收浮点/记法噪声（如 29.97002997 vs 29.97），必须远小于
-            # 整数帧率网格差：NTSC 29.97 与取整压缩的 30 网格相差 0.03，若
-            # 用 0.5 容差会把本闸要防的帧域错位判成匹配
-            cand_fps = float(info['fps'] or 0)
-            return (cand_fps > 0 and analyze_fps > 0
-                    and abs(analyze_fps - cand_fps) <= 0.01)
-
-        if not _fps_domain_ok(base_info):
-            fallback_info = None
-            if base_video == video_path and compressed.is_file():
-                try:
-                    fallback_info = lsu.probe_video_stream(compressed)
-                except Exception:
-                    fallback_info = None
-            if fallback_info is not None and _fps_domain_ok(fallback_info):
-                print(f"[警告] 源帧率与字幕计划帧域不符（原片 "
-                      f"{float(base_info['fps'] or 0):g}fps vs 计划 "
-                      f"{analyze_fps:g}fps），以压缩件为基底（720p 交付）"
-                      f"防帧域错位")
-                base_video, base_info = compressed, fallback_info
-            else:
-                print(f"[警告] 源帧率与字幕计划帧域不符（基底 "
-                      f"{float(base_info['fps'] or 0):g}fps vs 计划 "
-                      f"{analyze_fps:g}fps），字幕替换不生效（帧域无法对齐），"
-                      f"跳过该视频: {label}")
-                skipped += 1
-                continue
-
-        base_dims = (base_info['width'], base_info['height'])
-        fps = float(base_info['fps'] or 0)
-        if fps <= 0:
-            print(f"[警告] 基底视频帧率不可用，跳过字幕替换: {label}")
-            skipped += 1
-            continue
-        n_total = base_info['nb_frames'] or lsu.count_video_frames(base_video)
+            return None
+        if s_fps <= 0:
+            return None
         try:
-            plan_frames = int(sub_plan['analyze_frame_count'])
-        except (KeyError, TypeError, ValueError):
-            plan_frames = n_total
-        if abs(plan_frames - n_total) > 1:
-            print(f"  [警告] 字幕计划帧数 {plan_frames} 与基底视频 {n_total} "
-                  f"相差 >1（装配以基底实测为准）")
-
-        if _subtitle_products_ready(video_path, base_video, segments_dir,
-                                    sub_plan, target_codes, base_dims,
-                                    n_total, logo_png):
-            print(f"  字幕替换成片已全部就绪，跳过（{label}）")
-            continue
-
-        # 1) 切段（源网格直切：无 fps 滤镜、无 scale，帧数钉死）
+            s_an_fps = float(s_plan.get('analyze_fps') or 0)
+        except (TypeError, ValueError):
+            s_an_fps = 0.0
+        if not (s_an_fps > 0 and abs(s_an_fps - s_fps) <= 0.01):
+            # 主循环此情形会回退压缩件或跳过；预切不抢跑，交给主循环裁定
+            return None
+        # 就绪免预切（镜像 span 侧 _slice_needed）：字幕替换成片已全部就绪的
+        # 视频，主循环进该视频即整视频跳过、零动作；此处置若照常预切，段切片
+        # 被 `-y` 重写翻新 mtime（subu.cut_segment_clips / lsu._run_ffmpeg 前置
+        # -y），而 _subtitle_products_ready 的 refs 含原始段切片，就绪判定随之
+        # 翻转 → 串行版应整视频跳过的视频被重新上传/擦除/装配，编辑重跑场景与
+        # 串行版分叉。已就绪则不登记预切（不 submit、不写 cut_cache）。
+        s_dims = (s_info['width'], s_info['height'])
+        s_total = s_info['nb_frames'] or lsu.count_video_frames(s_base)
         try:
-            print(f"  切字幕段 {len(segments)} 个（{label}，源帧率 "
-                  f"{fps:g}fps、原分辨率，帧数钉死）...")
-            clips = subu.cut_segment_clips(base_video, sub_plan, segments_dir,
-                                           video_path.stem, fps=fps)
-        except KeyboardInterrupt:
-            raise
-        except Exception as e:
-            print(f"[警告] 字幕段切片失败 {label}: {e}，跳过字幕替换")
-            failures.append((label, f"cut_segments: {e}"))
-            continue
-
-        remote_sub_dir = f"{dest_dir}/segments/{subu.SUBTITLE_DIRNAME}"
-        remote_plan = f"{remote_sub_dir}/{subu.SUBTITLE_PLAN_FILENAME}"
-        remote_out_dir = f"{remote_sub_dir}/{subu.SUBTITLE_ERASED_DIRNAME}"
-        remote_files: list[str] = []
-
-        # 2) 上传 plan + 段切片（上传失败 = 服务不可达/契约失约 → 硬中断）
-        try:
-            client.upload(sub_plan_file, task_id=task_id, dest_path=remote_plan)
-        except Exception as e:
-            _raise_subtitle_contract_error(
-                f"字幕计划上传失败（{e}）——字幕服务不可达，"
-                f"替换原字幕无法执行")
-        for attempt in (1, 2):
-            try:
-                for clip in clips:
-                    rel = f"{remote_sub_dir}/{clip.name}"
-                    client.upload(clip, task_id=task_id, dest_path=rel)
-                    if rel not in remote_files:
-                        remote_files.append(rel)
-                break
-            except Exception as e:
-                if attempt == 2:
-                    _raise_subtitle_contract_error(
-                        f"字幕段切片上传失败（{e}）——字幕服务不可达，"
-                        f"替换原字幕无法执行")
-                print(f"  [提示] 字幕段切片上传第 1 次失败（{e}），"
-                      f"重试一次")
-
-        # 3) 段级擦除（现有 1:1 erase_batch 原样用）→ 下载擦除段
-        result_path = (segments_dir / subu.SUBTITLE_DIRNAME /
-                       _SUBTITLE_ERASE_RESULT_FILENAME)
-        erased: dict[str, Path] = {}
-        print(f"远程字幕擦除: {label}（{len(segments)} 段）...")
-        try:
-            _run_remote_script(
-                client, "subtitle_stage.py",
-                ["erase_batch", remote_sub_dir, remote_plan,
-                 remote_out_dir],
-                task_id, "字幕擦除", ok_codes=(0, 8))
-        except KeyboardInterrupt:
-            raise
-        except Exception as e:
-            # 远程擦除任务未成功 = 字幕服务不可达/契约失约 → 硬中断（不降级
-            # 出「原字幕+新贴字」错片）；单段擦除失败由对账结果按段保留原画面
-            _raise_subtitle_contract_error(
-                f"字幕擦除任务未成功（{e}）——字幕服务不可达，"
-                f"替换原字幕无法执行")
-        # 对账文件：先删旧本地副本，防下载失败误读上一轮结果
-        try:
-            result_path.unlink(missing_ok=True)
-        except OSError:
+            if _subtitle_products_ready(entry_video, s_base, seg_dir, s_plan,
+                                        target_codes, s_dims, s_total,
+                                        logo_png):
+                return None
+        except Exception:
+            # 就绪判定自身异常：不据此断言已就绪，交给主循环正式裁定
             pass
-        result_rel = f"{remote_out_dir}/{_SUBTITLE_ERASE_RESULT_FILENAME}"
+        return s_base, s_plan, s_fps, seg_dir
+
+    def _schedule_precut(next_video: Path) -> None:
+        nonlocal precut_future
+        if next_video in cut_cache:
+            return
+        inputs = _resolve_cut_inputs(next_video)
+        if inputs is None:
+            return
+        s_base, s_plan, s_fps, s_seg = inputs
+
+        def _do_cut():
+            return subu.cut_segment_clips(s_base, s_plan, s_seg,
+                                          next_video.stem, fps=s_fps)
+
+        precut_future = {'video_path': next_video,
+                         'future': prefetch_pool.submit(_do_cut)}
+
+    def _take_precut(video_path: Path) -> None:
+        """若在飞行预切正对本视频，join 并把结果放入 cut_cache（失败仅告警，
+        主循环随后按原判据正式切）。预切指向别的视频时，把它的结果也收进
+        cut_cache（后续仍可用），失败吞掉。"""
+        nonlocal precut_future
+        if precut_future is None:
+            return
+        owner = precut_future['video_path']
+        fut = precut_future['future']
+        precut_future = None
         try:
-            _atomic_download(client, task_id, result_rel, result_path)
-            remote_files.append(result_rel)
+            cut_cache[owner] = fut.result()
+        except KeyboardInterrupt:
+            raise
         except Exception as e:
-            print(f"  [警告] 擦除对账文件下载失败（按原画面装配）: {e}")
-        erased, erased_remote = _download_subtitle_erased(
-            client, task_id, segments_dir, remote_out_dir, result_path,
-            segments, sub_plan_file, base_dims)
-        remote_files.extend(erased_remote)
+            if owner == video_path:
+                print(f"  [提示] 预切字幕段失败（进入该视频时重切）: {e}")
 
-        # 可用擦除段 → (segment_id, 0-based 含端帧区间)，逐语言共用
-        covered: list[tuple[str, tuple[int, int]]] = []
-        for seg in segments:
-            sid = seg.get('segment_id')
-            if not isinstance(sid, str) or sid not in erased:
-                continue
-            try:
-                f0, f1 = subu.segment_frame_range(seg)
-            except ValueError:
-                continue
-            if f0 < 0 or f1 >= n_total:
-                # 计划帧域与基底差 ±1 的边界段：超出基底即该段保留原画面，
-                # 防装配覆盖区越界（装配仍以基底实测帧域为准）
-                print(f"  [警告] 段 {sid} 帧域 [{f0},{f1}] 超出基底帧域 "
-                      f"0..{n_total - 1}——该段保留原画面")
-                continue
-            covered.append((sid, (f0, f1)))
-
-        # 4) 逐语言三段式装配
-        for code in target_codes:
-            out_video = build_translated_output_path(video_path, video_path,
-                                                     code)
-            if not out_video.exists():
-                print(f"[警告] 翻译成片不存在，跳过该语言字幕替换: "
-                      f"{out_video.name}")
+    # 有效条目列表（供预取下一条用）
+    try:
+        for entry_pos, (video_path, _data) in enumerate(all_entries):
+            task_id = _load_task_id(video_path, task_id_dir=task_id_dir)
+            if not task_id:
+                print(f"[警告] 未找到 task_id，跳过字幕替换: {video_path.name}")
                 skipped += 1
                 continue
-            lang_dir_name = get_language_dir_name(code)
-            final_audio = segments_dir / lang_dir_name / FINAL_AUDIO_FILENAME
-            if not final_audio.exists():
-                print(f"[警告] 最终音频缺失，跳过该语言字幕替换: {final_audio}")
-                failures.append((f"{label} ({code})", "final.mp3 缺失"))
+            dest_dir = _compute_dest_dir(video_path)
+            segments_dir = build_segments_dir(video_path)
+            label = video_path.name
+            sub_plan_file = subu.plan_path(segments_dir)
+            sub_plan, plan_err = subu.load_subtitle_plan(sub_plan_file)
+            if sub_plan is None:
+                # 失约（计划缺失/不可读）→ 硬中断，不跳过（显式 --replace-sub）
+                _raise_subtitle_contract_error(
+                    f"字幕计划不可用（{plan_err}），跳过即替换原字幕不生效: {label}")
+            segments = sub_plan.get('segments') or []
+            if not segments:
+                # 零检出 = 内容事实（视频本无烧录字幕），非失约，维持降级跳过
+                print(f"[提示] 字幕计划零检出（空 segments），跳过字幕替换: {label}")
+                skipped += 1
                 continue
-            product = build_subtitle_output_path(out_video)
-            render_ready = (segments_dir / lang_dir_name /
-                            _RENDER_READY_SRT_FILENAME)
-            clip_paths = [erased[sid] for sid, _ in covered]
-            clip_frames = [rng for _, rng in covered]
+            stale = subu.plan_staleness_reason(
+                sub_plan, subu.load_plan_meta(subu.plan_meta_path(segments_dir)),
+                None)
+            if stale is not None:
+                # 计划陈旧 = 前置失约（分析未按当前口径产出）→ 硬中断
+                _raise_subtitle_contract_error(
+                    f"字幕计划陈旧（{stale}），跳过即替换原字幕不生效: {label}")
 
-            # 装配幂等：产物新于全部输入且帧数/分辨率一致 → 跳过
-            if product.exists():
-                refs = [sub_plan_file, subu.style_meta_path(segments_dir),
-                        render_ready, base_video, final_audio, logo_png,
-                        *clip_paths]
-                refs = [f for f in refs if f is not None and f.exists()]
-                if refs and product.stat().st_mtime > max(
-                        f.stat().st_mtime for f in refs):
+            # 基底裁定：纯单开=原片；-v 同开=Step 1 压缩件（压缩失败回退原片）
+            compressed = build_compressed_upload_path(video_path)
+            base_video = (compressed
+                          if (enable_visual_diarization and compressed.is_file())
+                          else video_path)
+            try:
+                base_info = lsu.probe_video_stream(base_video)
+            except Exception as e:
+                print(f"[警告] 基底视频探测失败，跳过字幕替换 {label}: {e}")
+                skipped += 1
+                continue
+
+            # 帧率域闸：字幕 plan 在分析件（Step 1 压缩件）帧域生成。纯单开以
+            # 原片作基底仅当帧率域匹配；不匹配（NTSC 29.97 源被取整压缩成
+            # 30fps 网格后 plan=30、原片=29.97，帧号换算随时长渐进漂移）→ 基底
+            # 回退压缩件（域恒匹配，720p 交付）；压缩件也缺/不符 → 跳过该视频
+            # （不错位出片，翻译照常）。analyze_fps 缺失按不匹配处理（防御）。
+            try:
+                analyze_fps = float(sub_plan.get('analyze_fps') or 0)
+            except (TypeError, ValueError):
+                analyze_fps = 0.0
+
+            def _fps_domain_ok(info: dict) -> bool:
+                # 容差只吸收浮点/记法噪声（如 29.97002997 vs 29.97），必须远小于
+                # 整数帧率网格差：NTSC 29.97 与取整压缩的 30 网格相差 0.03，若
+                # 用 0.5 容差会把本闸要防的帧域错位判成匹配
+                cand_fps = float(info['fps'] or 0)
+                return (cand_fps > 0 and analyze_fps > 0
+                        and abs(analyze_fps - cand_fps) <= 0.01)
+
+            if not _fps_domain_ok(base_info):
+                fallback_info = None
+                if base_video == video_path and compressed.is_file():
                     try:
-                        info = lsu.probe_video_stream(product)
-                        frames = info['nb_frames'] or \
-                            lsu.count_video_frames(product)
-                        fresh = ((info['width'], info['height']) == base_dims
-                                 and abs(frames - n_total) <= 1)
+                        fallback_info = lsu.probe_video_stream(compressed)
                     except Exception:
-                        fresh = False
-                    if fresh:
-                        print(f"  字幕替换成片已就绪，跳过: {product.name}")
-                        succeeded.append(
-                            f"{label} ({code}): 跳过（已就绪）")
-                        continue
+                        fallback_info = None
+                if fallback_info is not None and _fps_domain_ok(fallback_info):
+                    print(f"[警告] 源帧率与字幕计划帧域不符（原片 "
+                          f"{float(base_info['fps'] or 0):g}fps vs 计划 "
+                          f"{analyze_fps:g}fps），以压缩件为基底（720p 交付）"
+                          f"防帧域错位")
+                    base_video, base_info = compressed, fallback_info
+                else:
+                    print(f"[警告] 源帧率与字幕计划帧域不符（基底 "
+                          f"{float(base_info['fps'] or 0):g}fps vs 计划 "
+                          f"{analyze_fps:g}fps），字幕替换不生效（帧域无法对齐），"
+                          f"跳过该视频: {label}")
+                    skipped += 1
+                    continue
 
-            for attempt in (1, 2):
-                print(f"  装配字幕替换成片: {product.name}（覆盖 "
-                      f"{len(clip_paths)}/{len(segments)} 段：擦除段替换"
-                      f"+贴字+混音）...")
-                reason = _assemble_subtitle_video(
-                    base_video, final_audio, clip_paths, clip_frames,
-                    n_total, fps, product, base_dims=base_dims,
-                    use_gpu=use_gpu, render_ready_srt=render_ready,
-                    style_meta_src=subu.style_meta_path(segments_dir),
-                    fonts_dir=FONTS_DIR, logo_png=logo_png,
-                    logo_corner=logo_corner, logo_hold=logo_hold,
-                    logo_fade=logo_fade, logo_rest=logo_rest,
-                    logo_pop=logo_pop)
-                if reason is None:
-                    print(f"  字幕替换成片已保存: {product}")
-                    break
-                print(f"  [装配失败·第 {attempt} 次] {reason}")
-            else:
-                print(f"[警告] 字幕替换装配两次失败，保留旧产物: "
-                      f"{product.name}")
-                failures.append((f"{label} ({code})", "装配两次失败"))
+            base_dims = (base_info['width'], base_info['height'])
+            fps = float(base_info['fps'] or 0)
+            if fps <= 0:
+                print(f"[警告] 基底视频帧率不可用，跳过字幕替换: {label}")
+                skipped += 1
+                continue
+            n_total = base_info['nb_frames'] or lsu.count_video_frames(base_video)
+            try:
+                plan_frames = int(sub_plan['analyze_frame_count'])
+            except (KeyError, TypeError, ValueError):
+                plan_frames = n_total
+            if abs(plan_frames - n_total) > 1:
+                print(f"  [警告] 字幕计划帧数 {plan_frames} 与基底视频 {n_total} "
+                      f"相差 >1（装配以基底实测为准）")
+
+            if _subtitle_products_ready(video_path, base_video, segments_dir,
+                                        sub_plan, target_codes, base_dims,
+                                        n_total, logo_png):
+                print(f"  字幕替换成片已全部就绪，跳过（{label}）")
                 continue
 
-            missing = len(segments) - len(clip_paths)
-            if missing:
-                failures.append((f"{label} ({code})",
-                                 f"{missing} 段擦除失败/不可用"
-                                 f"（该段保留原画面）"))
-            else:
-                succeeded.append(f"{label} ({code}): 覆盖 "
-                                 f"{len(clip_paths)}/{len(segments)} 段")
+            # 1) 切段（源网格直切：无 fps 滤镜、无 scale，帧数钉死）
+            #    优先取本视频的在飞/已完成预切结果（重叠点 2：上一视频擦除期已
+            #    并切）；缺失或预切失败则按原判据正式切。
+            _take_precut(video_path)
+            clips = cut_cache.pop(video_path, None)
+            if clips is None:
+                try:
+                    print(f"  切字幕段 {len(segments)} 个（{label}，源帧率 "
+                          f"{fps:g}fps、原分辨率，帧数钉死）...")
+                    clips = subu.cut_segment_clips(base_video, sub_plan, segments_dir,
+                                                   video_path.stem, fps=fps)
+                except KeyboardInterrupt:
+                    raise
+                except Exception as e:
+                    print(f"[警告] 字幕段切片失败 {label}: {e}，跳过字幕替换")
+                    failures.append((label, f"cut_segments: {e}"))
+                    continue
 
-        # 远端临时件清理（上传段切片/擦除段/对账；调试模式保留）
-        if not keep_server_files:
-            _subtitle_cleanup_server(client, task_id, remote_files)
+            remote_sub_dir = f"{dest_dir}/segments/{subu.SUBTITLE_DIRNAME}"
+            remote_plan = f"{remote_sub_dir}/{subu.SUBTITLE_PLAN_FILENAME}"
+            remote_out_dir = f"{remote_sub_dir}/{subu.SUBTITLE_ERASED_DIRNAME}"
+            remote_files: list[str] = []
 
+            # 2) 上传 plan + 段切片（上传失败 = 服务不可达/契约失约 → 硬中断）
+            try:
+                client.upload(sub_plan_file, task_id=task_id, dest_path=remote_plan)
+            except Exception as e:
+                _raise_subtitle_contract_error(
+                    f"字幕计划上传失败（{e}）——字幕服务不可达，"
+                    f"替换原字幕无法执行")
+            for attempt in (1, 2):
+                try:
+                    for clip in clips:
+                        rel = f"{remote_sub_dir}/{clip.name}"
+                        client.upload(clip, task_id=task_id, dest_path=rel)
+                        if rel not in remote_files:
+                            remote_files.append(rel)
+                    break
+                except Exception as e:
+                    if attempt == 2:
+                        _raise_subtitle_contract_error(
+                            f"字幕段切片上传失败（{e}）——字幕服务不可达，"
+                            f"替换原字幕无法执行")
+                    print(f"  [提示] 字幕段切片上传第 1 次失败（{e}），"
+                          f"重试一次")
+
+            # 3) 段级擦除（现有 1:1 erase_batch 原样用）→ 下载擦除段
+            #    重叠点 2：远程擦除前，登记下一个视频的字幕段本地预切——擦除在
+            #    远程 GPU 队列阻塞期间，本地预切线程并行切下一视频的段。
+            if entry_pos + 1 < len(all_entries):
+                _schedule_precut(all_entries[entry_pos + 1][0])
+            result_path = (segments_dir / subu.SUBTITLE_DIRNAME /
+                           _SUBTITLE_ERASE_RESULT_FILENAME)
+            erased: dict[str, Path] = {}
+            print(f"远程字幕擦除: {label}（{len(segments)} 段）...")
+            try:
+                _run_remote_script(
+                    client, "subtitle_stage.py",
+                    ["erase_batch", remote_sub_dir, remote_plan,
+                     remote_out_dir],
+                    task_id, "字幕擦除", ok_codes=(0, 8))
+            except KeyboardInterrupt:
+                raise
+            except Exception as e:
+                # 远程擦除任务未成功 = 字幕服务不可达/契约失约 → 硬中断（不降级
+                # 出「原字幕+新贴字」错片）；单段擦除失败由对账结果按段保留原画面
+                _raise_subtitle_contract_error(
+                    f"字幕擦除任务未成功（{e}）——字幕服务不可达，"
+                    f"替换原字幕无法执行")
+            # 对账文件：先删旧本地副本，防下载失败误读上一轮结果
+            try:
+                result_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            result_rel = f"{remote_out_dir}/{_SUBTITLE_ERASE_RESULT_FILENAME}"
+            try:
+                _atomic_download(client, task_id, result_rel, result_path)
+                remote_files.append(result_rel)
+            except Exception as e:
+                print(f"  [警告] 擦除对账文件下载失败（按原画面装配）: {e}")
+            erased, erased_remote = _download_subtitle_erased(
+                client, task_id, segments_dir, remote_out_dir, result_path,
+                segments, sub_plan_file, base_dims)
+            remote_files.extend(erased_remote)
+
+            # 可用擦除段 → (segment_id, 0-based 含端帧区间)，逐语言共用
+            covered: list[tuple[str, tuple[int, int]]] = []
+            for seg in segments:
+                sid = seg.get('segment_id')
+                if not isinstance(sid, str) or sid not in erased:
+                    continue
+                try:
+                    f0, f1 = subu.segment_frame_range(seg)
+                except ValueError:
+                    continue
+                if f0 < 0 or f1 >= n_total:
+                    # 计划帧域与基底差 ±1 的边界段：超出基底即该段保留原画面，
+                    # 防装配覆盖区越界（装配仍以基底实测帧域为准）
+                    print(f"  [警告] 段 {sid} 帧域 [{f0},{f1}] 超出基底帧域 "
+                          f"0..{n_total - 1}——该段保留原画面")
+                    continue
+                covered.append((sid, (f0, f1)))
+
+            # 4) 逐语言三段式装配
+            for code in target_codes:
+                out_video = build_translated_output_path(video_path, video_path,
+                                                         code)
+                if not out_video.exists():
+                    print(f"[警告] 翻译成片不存在，跳过该语言字幕替换: "
+                          f"{out_video.name}")
+                    skipped += 1
+                    continue
+                lang_dir_name = get_language_dir_name(code)
+                final_audio = segments_dir / lang_dir_name / FINAL_AUDIO_FILENAME
+                if not final_audio.exists():
+                    print(f"[警告] 最终音频缺失，跳过该语言字幕替换: {final_audio}")
+                    failures.append((f"{label} ({code})", "final.mp3 缺失"))
+                    continue
+                product = build_subtitle_output_path(out_video)
+                render_ready = (segments_dir / lang_dir_name /
+                                _RENDER_READY_SRT_FILENAME)
+                clip_paths = [erased[sid] for sid, _ in covered]
+                clip_frames = [rng for _, rng in covered]
+
+                # 装配幂等：产物新于全部输入且帧数/分辨率一致 → 跳过
+                if product.exists():
+                    refs = [sub_plan_file, subu.style_meta_path(segments_dir),
+                            render_ready, base_video, final_audio, logo_png,
+                            *clip_paths]
+                    refs = [f for f in refs if f is not None and f.exists()]
+                    if refs and product.stat().st_mtime > max(
+                            f.stat().st_mtime for f in refs):
+                        try:
+                            info = lsu.probe_video_stream(product)
+                            frames = info['nb_frames'] or \
+                                lsu.count_video_frames(product)
+                            fresh = ((info['width'], info['height']) == base_dims
+                                     and abs(frames - n_total) <= 1)
+                        except Exception:
+                            fresh = False
+                        if fresh:
+                            print(f"  字幕替换成片已就绪，跳过: {product.name}")
+                            succeeded.append(
+                                f"{label} ({code}): 跳过（已就绪）")
+                            continue
+
+                for attempt in (1, 2):
+                    print(f"  装配字幕替换成片: {product.name}（覆盖 "
+                          f"{len(clip_paths)}/{len(segments)} 段：擦除段替换"
+                          f"+贴字+混音）...")
+                    reason = _assemble_subtitle_video(
+                        base_video, final_audio, clip_paths, clip_frames,
+                        n_total, fps, product, base_dims=base_dims,
+                        use_gpu=use_gpu, render_ready_srt=render_ready,
+                        style_meta_src=subu.style_meta_path(segments_dir),
+                        fonts_dir=FONTS_DIR, logo_png=logo_png,
+                        logo_corner=logo_corner, logo_hold=logo_hold,
+                        logo_fade=logo_fade, logo_rest=logo_rest,
+                        logo_pop=logo_pop)
+                    if reason is None:
+                        print(f"  字幕替换成片已保存: {product}")
+                        break
+                    print(f"  [装配失败·第 {attempt} 次] {reason}")
+                else:
+                    print(f"[警告] 字幕替换装配两次失败，保留旧产物: "
+                          f"{product.name}")
+                    failures.append((f"{label} ({code})", "装配两次失败"))
+                    continue
+
+                missing = len(segments) - len(clip_paths)
+                if missing:
+                    failures.append((f"{label} ({code})",
+                                     f"{missing} 段擦除失败/不可用"
+                                     f"（该段保留原画面）"))
+                else:
+                    succeeded.append(f"{label} ({code}): 覆盖 "
+                                     f"{len(clip_paths)}/{len(segments)} 段")
+
+            # 远端临时件清理（上传段切片/擦除段/对账；调试模式保留）
+            if not keep_server_files:
+                _subtitle_cleanup_server(client, task_id, remote_files)
+
+    finally:
+        # 收尾：任何退出路径（正常/致命/取消）都收掉在飞行预切线程，
+        # 避免非守护线程阻塞进程退出（取消时本地 ffmpeg 随进程中断终止）。
+        try:
+            prefetch_pool.shutdown(wait=True)
+        except KeyboardInterrupt:
+            pass
     print(f"--- 字幕替换汇总: 成功 {len(succeeded)} / 跳过 {skipped} / "
           f"失败 {len(failures)} ---")
     for name, reason in failures:
@@ -2540,6 +2923,256 @@ def _run_subtitle_stage(
 # ============================================================
 # 主流程
 # ============================================================
+
+def _sync_before_mux(video_data: dict[Path, dict],
+                     skipped_videos: list[Path],
+                     server_url: str,
+                     task_id_dir: Path | None) -> None:
+    """合成前文件同步检查：确保本地 segments 与服务端一致（所有模式统一执行）。
+
+    防止服务端重新生成的文件（如 combined.mp3/final.mp3）未被下载到本地；
+    批量模式下跳过的视频也同步（否则后续编辑重跑误判）。失败仅告警。
+    """
+    _log("合成前文件同步检查...")
+    try:
+        from remote_client import RemoteScriptClient
+        from audio_translate import _sync_files, _compute_dest_dir, _load_task_id
+        sync_client = RemoteScriptClient(server_url)
+        all_videos = list(video_data.keys()) + list(skipped_videos)
+        for video_path in all_videos:
+            task_id = _load_task_id(video_path, task_id_dir=task_id_dir)
+            if task_id:
+                dest_dir = _compute_dest_dir(video_path)
+                _sync_files(sync_client, task_id, video_path.parent,
+                            sub_dir=dest_dir, since=0)
+    except Exception as e:
+        print(f"  [警告] 合成前文件同步检查失败: {e}")
+
+
+def _burn_translated_videos(video_data: dict[Path, dict],
+                            skipped_videos: list[Path],
+                            target_codes: list[str],
+                            logo_png: Path | None,
+                            burn_logo_corner: str,
+                            burn_logo_hold: float,
+                            burn_logo_fade: float,
+                            burn_logo_rest: float,
+                            burn_logo_pop: bool) -> None:
+    """Step 3：逐语言逐视频把 final.mp3 合入画面产出翻译成片（本地 mux）。
+
+    纯本地 CPU/ffmpeg 旁路：默认 `-c:v copy` 直拷（零 GPU），带 logo 时
+    h264_nvenc 走专用编码块（不占 CUDA SM）——故可与 GPU 串行队列的远程
+    阶段墙钟重叠（并行编排见 process_video_pipeline）。逐项失败仅告警并
+    继续（该条翻译成片缺失，下游跳过该语言口型/字幕）。
+    """
+    # 视觉选角结果按 video_path 缓存：选角只依赖原视频、与目标语言无关，
+    # 避免多语言全量首跑重复抽帧+调模型
+    video_corner_cache: dict = {}
+
+    for code in target_codes:
+        _log(f"处理语言: {code}")
+        # Step 1 因"目标视频已存在"被跳过的视频也参与合成检查：
+        # 其 final.mp3 若在视频合成后被更新（如响度参数调整触发重新归一化），
+        # 需重新合成
+        all_entries = list(video_data.items()) + [
+            (v, {"upload": v.with_suffix(".mp3")}) for v in skipped_videos
+        ]
+        for video_path, data in all_entries:
+            try:
+                out_video = build_translated_output_path(video_path, video_path, code)
+                mp3_path = data["upload"]
+                # segments 目录由 upload 文件的 parent 决定（视频/mp3 同父目录），
+                # 所以 build_segments_dir(upload) 与 build_segments_dir(video_path) 等价。
+                segments_dir = build_segments_dir(mp3_path)
+                lang_dir = segments_dir / get_language_dir_name(code)
+                final_audio = lang_dir / FINAL_AUDIO_FILENAME
+
+                if out_video.exists():
+                    # 音频更新检测：final.mp3 的 mtime 晚于视频合成时间
+                    # （响度参数调整后重新归一化 / 编辑重跑重新混音后同步下载）
+                    # -> 删除旧视频，用最新音频重新合成
+                    # （两个 mtime 均为本地文件系统时钟，无客户端/服务端时间差问题）
+                    if final_audio.exists() and \
+                            final_audio.stat().st_mtime > out_video.stat().st_mtime:
+                        print(f"音频已更新（新于视频合成时间），删除旧视频重新合成: {out_video.name}")
+                        try:
+                            out_video.unlink()
+                        except OSError as e:
+                            print(f"[警告] 无法删除 {out_video.name}: {e}")
+                            continue
+                    else:
+                        print(f"目标视频已存在，跳过: {out_video}")
+                        continue
+
+                if not final_audio.exists():
+                    print(f"最终音频未找到 ({video_path.name}, {code})，跳过音轨合并")
+                    continue
+
+                # 视频不做任何伸缩，直接 mux；logo_png 非 None 时叠加品牌水印
+                # （默认避让选角 + 60s 循环 + 弹出动画，共享实现 logo_overlay）
+                # 视觉选角：打标开启且 corner=auto 时先问视觉模型；未配置网关/失败
+                # 返回 None 维持 auto（mux 内部再走本地统计），显式指定角完全绕过视觉
+                mux_corner = burn_logo_corner
+                if logo_png is not None and burn_logo_corner == "auto":
+                    if video_path not in video_corner_cache:
+                        video_corner_cache[video_path] = select_logo_corner(video_path)
+                    picked = video_corner_cache[video_path]
+                    if picked:
+                        mux_corner = picked["corner"]
+                        print(f"  [logo选角] 视觉选角生效（{picked.get('model', '未知模型')}）: {mux_corner}")
+                _log(f"  合并音轨: {video_path.name} + {final_audio.name} -> {out_video.name}...")
+                mux_audio_into_video(video_path, final_audio, out_video, logo_png=logo_png,
+                                     logo_corner=mux_corner,
+                                     logo_hold=burn_logo_hold,
+                                     logo_fade=burn_logo_fade,
+                                     logo_rest=burn_logo_rest,
+                                     logo_pop=burn_logo_pop)
+                _log(f"  翻译视频已保存: {out_video}")
+
+            except Exception as e:
+                print(f"[错误] 处理 {video_path.name} ({code}) 失败: {e}")
+
+
+def _run_lipsync_parallel(
+    video_data: dict[Path, dict],
+    skipped_videos: list[Path],
+    target_codes: list[str],
+    server_url: str,
+    *,
+    logo_png: Path | None,
+    burn_logo_corner: str,
+    burn_logo_hold: float,
+    burn_logo_fade: float,
+    burn_logo_rest: float,
+    burn_logo_pop: bool,
+    task_id_dir: Path | None,
+    keep_server_files: bool,
+    lipsync_clear_cache: bool,
+    lipsync_reanalyze: bool,
+    replace_sub: bool,
+    use_gpu: bool,
+) -> None:
+    """Step 3 成片烧录（本地 CPU 旁路）∥ Step 4 口型分析（远程 GPU 队列）并行编排。
+
+    时间线（用户 2026-12-09 拍板，GPU 串行红线已并入）：
+      T0  Step 2 完成，一切分析材料就绪（VD 档案/句窗/原声分句/final.mp3）
+      ├─ Thread B：Step 3 mux 烧录（本地 CPU/ffmpeg；copy 直拷零 GPU / nvenc
+      │           走专用编码块不占 CUDA SM）——重叠点 1
+      └─ 主线程：Step 4a 口型分析（远程 GPU，经 409 一对一队列串行）
+      Step 4a 完成且 Thread B join（翻译成片齐备）后：Step 4b/4c 生成 + 装配
+      （gate 在翻译成片就绪，依赖序不变；-v/-r 双开的容器擦除仍在 4b 内按
+      GPU 队列序串行：擦除先于生成）。
+
+    并发形态 = 最小线程化：ThreadPoolExecutor(max_workers=1) 跑 Thread B，
+    主线程驱动远程队列；两分支结果各自 _BranchError 聚合，join 后统一按
+    原失败语义处置（不静默、不误判成功）：
+      - Thread B（mux）失败：逐项 mux 内部已「警告并继续」，线程体本身不抛；
+        兜底线程级异常仅告警（该阶段既有失败语义：翻译成片缺失，下游跳过）。
+      - 主线程 4a 失败：analyze 内部已「警告并继续」，不外抛。
+      - 4b/4c ClientFatalError（双开字幕链前置失约）：join Thread B 后上抛，
+        干净整体失败（不留半途被误读为成功）。
+      - Ctrl+C：两分支各自的取消链路（本地 ffmpeg 子进程随中断、远程
+        client.cancel）生效；主线程 join Thread B 后原样上抛（外层 130 退出）。
+
+    远程串行红线：客户端绝不同时发两个远程任务——4a 与 Thread B 的本地
+    mux 并行，远程调用只在主线程一路推进（分析 → 擦除 → 生成），由服务端
+    max_concurrent_tasks=1 + 409 天然兜底（服务端零改动）。
+    """
+    step_start = time.perf_counter()
+    _log("--- 后期链并行: Step 3 成片烧录 ∥ Step 4a 口型分析 ---")
+
+    def _burn_body():
+        _log("--- Step 3: 合并音轨（本地 CPU 旁路，与口型分析并行）---")
+        _burn_translated_videos(
+            video_data, skipped_videos, target_codes, logo_png=logo_png,
+            burn_logo_corner=burn_logo_corner, burn_logo_hold=burn_logo_hold,
+            burn_logo_fade=burn_logo_fade, burn_logo_rest=burn_logo_rest,
+            burn_logo_pop=burn_logo_pop)
+        _log(f"Step 3 完成，耗时 "
+             f"{_format_duration(time.perf_counter() - step_start)}")
+
+    executor = ThreadPoolExecutor(max_workers=1,
+                                  thread_name_prefix="step3-mux")
+    prepared: list[dict] = []
+    failures: list[tuple[str, str]] = []
+    skipped = 0
+    analyze_fatal: BaseException | None = None
+    analyze_error: Exception | None = None
+    burn_future = None
+    try:
+        # Thread B：本地 CPU 旁路（成片烧录）
+        burn_future = executor.submit(_run_branch_capturing, _burn_body)
+
+        # 主线程：远程 GPU 串行队列首段——4a 口型分析（与烧录重叠）
+        _log("--- Step 4a: 口型分析（远程 GPU 串行队列）---")
+        try:
+            prepared, failures, skipped = _lipsync_analyze(
+                video_data, skipped_videos, target_codes, server_url,
+                task_id_dir=task_id_dir, lipsync_reanalyze=lipsync_reanalyze,
+                use_gpu=use_gpu)
+        except ClientFatalError as e:
+            # 双开字幕链前置失约（4a 不产生，防御未来）：join Thread B 后上抛
+            analyze_fatal = e
+        except KeyboardInterrupt:
+            raise
+        except Exception as e:
+            # 阶段级异常（如客户端构造失败）沿用「口型失败不阻断」：记下，
+            # join Thread B 后按告警收尾，不中断翻译成片交付
+            analyze_error = e
+        _log(f"Step 4a 完成，耗时 "
+             f"{_format_duration(time.perf_counter() - step_start)}")
+
+        # join Thread B（成片烧录）：成片就绪方可进入逐语言生成/装配（gate）。
+        burn_result = _join_branch(burn_future)
+        if burn_result is not None:
+            # 线程级异常：mux 逐项失败本已「警告并继续」，此处仅兜底告警，
+            # 不阻断口型链（口径：口型失败不阻断，翻译成片照常/已尽量交付）
+            print(f"[警告] 成片烧录线程异常（不影响口型阶段）: "
+                  f"{burn_result.exc}")
+    except KeyboardInterrupt:
+        # Ctrl+C：两分支各自的取消链路已生效；等 Thread B 收尾（本地 ffmpeg
+        # 子进程随进程中断）后原样上抛，由外层统一走 130 退出。
+        if burn_future is not None:
+            try:
+                _join_branch(burn_future)
+            except KeyboardInterrupt:
+                pass
+        raise
+    finally:
+        executor.shutdown(wait=True)
+
+    if analyze_fatal is not None:
+        # 干净整体失败：Thread B 已 join（不留半途被误读为成功）
+        raise analyze_fatal
+    if analyze_error is not None:
+        # 分析阶段级异常：口型链跳过，翻译成片照常交付（既有失败语义）
+        print(f"[警告] 口型对齐阶段异常，已跳过: {analyze_error}")
+        return
+
+    # ── Step 4b/4c：逐 span/容器生成（远程 GPU 串行）+ 本地切/装配 ──
+    step_gen_start = time.perf_counter()
+    _log("--- Step 4b/4c: 口型生成与装配 ---")
+    try:
+        _lipsync_generate(
+            prepared, target_codes, server_url,
+            keep_server_files=keep_server_files,
+            lipsync_clear_cache=lipsync_clear_cache, replace_sub=replace_sub,
+            logo_png=logo_png, logo_corner=burn_logo_corner,
+            logo_hold=burn_logo_hold, logo_fade=burn_logo_fade,
+            logo_rest=burn_logo_rest, logo_pop=burn_logo_pop,
+            use_gpu=use_gpu, failures=failures, skipped=skipped)
+    except KeyboardInterrupt:
+        raise
+    except ClientFatalError:
+        # 双开并集：显式 --replace-sub 字幕链前置失约 = 硬中断，不兜底降级。
+        # Thread B 已 join（上方），此处上抛即干净整体失败，不留半途被误读。
+        raise
+    except Exception as e:
+        # 兜底：阶段级异常也不中断已完成的翻译成片交付
+        print(f"[警告] 口型对齐阶段异常，已跳过: {e}")
+    _log(f"Step 4 完成，耗时 "
+         f"{_format_duration(time.perf_counter() - step_gen_start)}")
+
 
 def process_video_pipeline(
     video_paths: list[Path],
@@ -3047,7 +3680,6 @@ def process_video_pipeline(
         return
 
     step_start = time.perf_counter()
-    _log("--- Step 3: 合并音轨 ---")
 
     # 品牌水印：默认打标；--burn-logo-image 指定自定义图（存在性已在入口校验）；
     # 用品牌默认图时资产缺失警告一次并降级为不打标，不阻断合成
@@ -3060,159 +3692,73 @@ def process_video_pipeline(
         else:
             print(f"[警告] 品牌水印 logo 资产缺失，本次合成不打标: {BRAND_LOGO_PATH}")
 
-    # 合成前同步检查：确保本地文件与服务端一致（所有模式统一执行）
-    # 防止服务端重新生成的文件（如 combined.mp3/final.mp3）未被下载到本地
-    # 批量模式下，跳过的视频也需要同步（服务端 -> 客户端），
-    # 否则后续编辑重跑时本地 segments 不完整会导致误判
-    _log("合成前文件同步检查...")
-    try:
-        from remote_client import RemoteScriptClient
-        from audio_translate import _sync_files, _compute_dest_dir, _load_task_id
-        sync_client = RemoteScriptClient(server_url)
-        # 同步所有视频（包括跳过的），确保本地 segments 与服务端一致
-        all_videos = list(video_data.keys()) + skipped_videos
-        for video_path in all_videos:
-            task_id = _load_task_id(video_path, task_id_dir=task_id_dir)
-            if task_id:
-                dest_dir = _compute_dest_dir(video_path)
-                _sync_files(sync_client, task_id, video_path.parent,
-                           sub_dir=dest_dir, since=0)
-    except Exception as e:
-        print(f"  [警告] 合成前文件同步检查失败: {e}")
+    # 合成前同步检查：Step 3（mux 需本地 final.mp3）与 Step 4（口型需本地
+    # 压缩视频/ASR 句窗）都会消费本地 segments，串行版此处单次同步覆盖两者；
+    # 并行版同样在重叠开始前一次性同步，两分支都读到一致本地状态。
+    _sync_before_mux(video_data, skipped_videos, server_url, task_id_dir)
 
-    # 视觉选角结果按 video_path 缓存：选角只依赖原视频、与目标语言无关，避免多语言全量首跑重复抽帧+调模型
-    video_corner_cache: dict = {}
-
-    for code in target_codes:
-        _log(f"处理语言: {code}")
-        # Step 1 因"目标视频已存在"被跳过的视频也参与合成检查：
-        # 其 final.mp3 若在视频合成后被更新（如响度参数调整触发重新归一化），需重新合成
-        all_entries = list(video_data.items()) + [
-            (v, {"upload": v.with_suffix(".mp3")}) for v in skipped_videos
-        ]
-        for video_path, data in all_entries:
-            try:
-                out_video = build_translated_output_path(video_path, video_path, code)
-                mp3_path = data["upload"]
-                # segments 目录由 upload 文件的 parent 决定（视频/mp3 同父目录），
-                # 所以 build_segments_dir(upload) 与 build_segments_dir(video_path) 等价。
-                segments_dir = build_segments_dir(mp3_path)
-                lang_dir = segments_dir / get_language_dir_name(code)
-                final_audio = lang_dir / FINAL_AUDIO_FILENAME
-
-                if out_video.exists():
-                    # 音频更新检测：final.mp3 的 mtime 晚于视频合成时间
-                    # （响度参数调整后重新归一化 / 编辑重跑重新混音后同步下载）
-                    # -> 删除旧视频，用最新音频重新合成
-                    # （两个 mtime 均为本地文件系统时钟，无客户端/服务端时间差问题）
-                    if final_audio.exists() and \
-                            final_audio.stat().st_mtime > out_video.stat().st_mtime:
-                        print(f"音频已更新（新于视频合成时间），删除旧视频重新合成: {out_video.name}")
-                        try:
-                            out_video.unlink()
-                        except OSError as e:
-                            print(f"[警告] 无法删除 {out_video.name}: {e}")
-                            continue
-                    else:
-                        print(f"目标视频已存在，跳过: {out_video}")
-                        continue
-
-                if not final_audio.exists():
-                    print(f"最终音频未找到 ({video_path.name}, {code})，跳过音轨合并")
-                    continue
-
-                # 视频不做任何伸缩，直接 mux；logo_png 非 None 时叠加品牌水印
-                # （默认避让选角 + 60s 循环 + 弹出动画，共享实现 logo_overlay）
-                # 视觉选角：打标开启且 corner=auto 时先问视觉模型；未配置网关/失败
-                # 返回 None 维持 auto（mux 内部再走本地统计），显式指定角完全绕过视觉
-                mux_corner = burn_logo_corner
-                if logo_png is not None and burn_logo_corner == "auto":
-                    if video_path not in video_corner_cache:
-                        video_corner_cache[video_path] = select_logo_corner(video_path)
-                    picked = video_corner_cache[video_path]
-                    if picked:
-                        mux_corner = picked["corner"]
-                        print(f"  [logo选角] 视觉选角生效（{picked.get('model', '未知模型')}）: {mux_corner}")
-                _log(f"  合并音轨: {video_path.name} + {final_audio.name} -> {out_video.name}...")
-                mux_audio_into_video(video_path, final_audio, out_video, logo_png=logo_png,
-                                     logo_corner=mux_corner,
-                                     logo_hold=burn_logo_hold,
-                                     logo_fade=burn_logo_fade,
-                                     logo_rest=burn_logo_rest,
-                                     logo_pop=burn_logo_pop)
-                _log(f"  翻译视频已保存: {out_video}")
-
-            except Exception as e:
-                print(f"[错误] 处理 {video_path.name} ({code}) 失败: {e}")
-
-    _log(f"Step 3 完成，耗时 {_format_duration(time.perf_counter() - step_start)}")
-
-    # ── Step 3.5: 字幕替换（--replace-sub 单开；双开由 Step 4 承载）──
-    # 条件：--replace-sub 且未开 --lipsync（-v + --replace-sub 无 --lipsync
-    # 也走本步）。擦除原字幕 + 客户端贴字产出 `_sub` 成片；翻译成片照常交付，
-    # 失败一律警告并继续。必须早于 US3 归档（复用服务端任务目录做擦除）。
-    if replace_sub and not lipsync:
-        step_start = time.perf_counter()
-        _log("--- Step 3.5: 字幕替换 ---")
-        try:
-            _run_subtitle_stage(
-                video_data, skipped_videos, target_codes, server_url,
-                task_id_dir=task_id_dir,
-                enable_visual_diarization=enable_visual_diarization,
-                keep_server_files=keep_server_files,
-                logo_png=logo_png,
-                logo_corner=burn_logo_corner,
-                logo_hold=burn_logo_hold,
-                logo_fade=burn_logo_fade,
-                logo_rest=burn_logo_rest,
-                logo_pop=burn_logo_pop,
-                use_gpu=use_gpu)
-        except KeyboardInterrupt:
-            raise
-        except ClientFatalError:
-            # 显式 --replace-sub 字幕链前置失约 = 硬中断（2026-12-08 拍板），
-            # 不再兜底降级——原样上抛由入口 >>> ERROR + 非零退出
-            raise
-        except Exception as e:
-            # 兜底：阶段级异常也不中断已完成的翻译成片交付
-            print(f"[警告] 字幕替换阶段异常，已跳过: {e}")
-        _log(f"Step 3.5 完成，耗时 {_format_duration(time.perf_counter() - step_start)}")
-
-    # ── Step 4: 口型对齐（可选）────────────────────
-    # 必须早于 US3 归档：口型阶段要复用服务端任务目录（上传压缩视频/高清切片、
-    # 下载 plan 与口型产物），归档会把服务端本地文件清掉。失败一律警告并继续，
-    # 翻译成片照常交付（产物并存，口型失败不阻断）；
-    # stop_after_translation 已在上方提前 return，不走本步。
     if lipsync:
-        step_start = time.perf_counter()
-        _log("--- Step 4: 口型对齐 ---")
-        step_kwargs = dict(
+        # ── 并行编排：Thread B（本地 CPU 旁路，Step 3 成片烧录）∥ 主线程
+        #    （远程 GPU 串行队列，Step 4a 口型分析）——重叠点 1。
+        #    分析完成且 Thread B join（成片就绪）后再驱动 4b/4c 生成与装配。
+        _run_lipsync_parallel(
+            video_data, skipped_videos, target_codes, server_url,
+            logo_png=logo_png,
+            burn_logo_corner=burn_logo_corner,
+            burn_logo_hold=burn_logo_hold,
+            burn_logo_fade=burn_logo_fade,
+            burn_logo_rest=burn_logo_rest,
+            burn_logo_pop=burn_logo_pop,
             task_id_dir=task_id_dir,
             keep_server_files=keep_server_files,
             lipsync_clear_cache=lipsync_clear_cache,
             lipsync_reanalyze=lipsync_reanalyze,
             replace_sub=replace_sub,
-            logo_png=logo_png,
-            logo_corner=burn_logo_corner,
-            logo_hold=burn_logo_hold,
-            logo_fade=burn_logo_fade,
-            logo_rest=burn_logo_rest,
-            logo_pop=burn_logo_pop,
             use_gpu=use_gpu,
         )
-        try:
-            _run_lipsync_stage(
-                video_data, skipped_videos, target_codes,
-                server_url, **step_kwargs)
-        except KeyboardInterrupt:
-            raise
-        except ClientFatalError:
-            # 双开并集：显式 --replace-sub 字幕链前置失约 = 硬中断，不兜底降级
-            raise
-        except Exception as e:
-            # 兜底：阶段级异常也不中断已完成的翻译成片交付
-            print(f"[警告] 口型对齐阶段异常，已跳过: {e}")
-        _log(f"Step 4 完成，耗时 {_format_duration(time.perf_counter() - step_start)}")
+    else:
+        # ── 串行：Step 3 成片烧录 → （--replace-sub 单开）Step 3.5 字幕替换 ──
+        # Step 3 本地 CPU 旁路（mux），无 GPU 阶段可重叠，保持串行。
+        _log("--- Step 3: 合并音轨 ---")
+        _burn_translated_videos(
+            video_data, skipped_videos, target_codes, logo_png=logo_png,
+            burn_logo_corner=burn_logo_corner, burn_logo_hold=burn_logo_hold,
+            burn_logo_fade=burn_logo_fade, burn_logo_rest=burn_logo_rest,
+            burn_logo_pop=burn_logo_pop)
+        _log(f"Step 3 完成，耗时 "
+             f"{_format_duration(time.perf_counter() - step_start)}")
+
+        # ── Step 3.5: 字幕替换（--replace-sub 单开；双开由 Step 4 承载）──
+        # 条件：--replace-sub 且未开 --lipsync（-v + --replace-sub 无 --lipsync
+        # 也走本步）。擦除原字幕 + 客户端贴字产出 `_sub` 成片；翻译成片照常
+        # 交付，失败一律警告并继续。必须早于 US3 归档（复用服务端任务目录做擦除）。
+        if replace_sub:
+            step_start = time.perf_counter()
+            _log("--- Step 3.5: 字幕替换 ---")
+            try:
+                _run_subtitle_stage(
+                    video_data, skipped_videos, target_codes, server_url,
+                    task_id_dir=task_id_dir,
+                    enable_visual_diarization=enable_visual_diarization,
+                    keep_server_files=keep_server_files,
+                    logo_png=logo_png,
+                    logo_corner=burn_logo_corner,
+                    logo_hold=burn_logo_hold,
+                    logo_fade=burn_logo_fade,
+                    logo_rest=burn_logo_rest,
+                    logo_pop=burn_logo_pop,
+                    use_gpu=use_gpu)
+            except KeyboardInterrupt:
+                raise
+            except ClientFatalError:
+                # 显式 --replace-sub 字幕链前置失约 = 硬中断（2026-12-08 拍板），
+                # 不再兜底降级——原样上抛由入口 >>> ERROR + 非零退出
+                raise
+            except Exception as e:
+                # 兜底：阶段级异常也不中断已完成的翻译成片交付
+                print(f"[警告] 字幕替换阶段异常，已跳过: {e}")
+            _log(f"Step 3.5 完成，耗时 "
+                 f"{_format_duration(time.perf_counter() - step_start)}")
 
     # 所有视频合并完成后，归档服务端任务到 US3
     if not keep_server_files:

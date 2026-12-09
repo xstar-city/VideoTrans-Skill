@@ -123,7 +123,7 @@ class TestLogoPngSelection(unittest.TestCase):
             mock.patch.object(
                 video_translate, "detect_gpu_available", lambda: False),
             mock.patch.object(
-                video_translate, "_run_lipsync_stage", fake_step),
+                video_translate, "_run_lipsync_parallel", fake_step),
         ):
             video_translate.process_video_pipeline(
                 [], ["en"], "http://mock", lipsync=True, **kwargs)
