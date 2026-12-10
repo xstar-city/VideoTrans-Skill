@@ -46,7 +46,7 @@ import video_translate as vt
 _OK = {"status": "done", "return_code": 0}
 
 LOCAL_PLAN = {
-    "plan_version": 5,
+    "plan_version": 6,
     "payload_fingerprint": "fp-local",
     "analysis": {"n_total_frames": 50,
                  "asd": {"audio_source": "vocals"}},
@@ -56,7 +56,7 @@ LOCAL_PLAN = {
 }
 
 NEW_PLAN = {
-    "plan_version": 5,
+    "plan_version": 6,
     "payload_fingerprint": "fp-remote-new",
     "analysis": {"n_total_frames": 100,
                  "asd": {"audio_source": "vocals"}},
@@ -76,7 +76,7 @@ def _plan_bytes(plan: dict) -> bytes:
 def _stale_embedded_plan() -> dict:
     """音源口径为 embedded 的计划（判据 7 应判陈旧，供「证据口径漂移重分析」用例）。"""
     return {
-        "plan_version": 5,
+        "plan_version": 6,
         "payload_fingerprint": "fp-embedded",
         "analysis": {"n_total_frames": 20,
                      "asd": {"audio_source": "embedded"}},
@@ -128,7 +128,7 @@ class TestPlanStalenessReason(unittest.TestCase):
 
     def _plan(self, asd_audio_source='vocals'):
         """组最小 plan；asd_audio_source=None 表示 plan 无 analysis.asd 字段。"""
-        plan = {"plan_version": 5, "payload_fingerprint": "fp",
+        plan = {"plan_version": 6, "payload_fingerprint": "fp",
                 "analysis": {"n_total_frames": 50}, "spans": [{"index": 0}]}
         if asd_audio_source is not None:
             plan["analysis"]["asd"] = {"audio_source": asd_audio_source}
@@ -454,7 +454,7 @@ class TestStageNoDrivingSpans(unittest.TestCase):
         def fake_prepare(client, task_id, dest_dir, video_path, segments_dir,
                          use_gpu, *, force_reanalyze=False):
             force_calls.append(force_reanalyze)
-            return ({"plan_version": 5, "payload_fingerprint": "fp",
+            return ({"plan_version": 6, "payload_fingerprint": "fp",
                      "analysis": {"n_total_frames": 1,
                                   "asd": {"audio_source": "vocals"}},
                      "spans": []}, [])
