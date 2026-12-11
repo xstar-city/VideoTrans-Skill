@@ -58,7 +58,8 @@ UNION_MANIFEST_FILENAME = 'union-manifest.json'
 
 # 字幕分析口径版本：analyze 链的坐标基准/分段规则等口径变更时递增；
 # sidecar 记录与当前不符即判计划陈旧（重跑 analyze）
-SUBTITLE_ANALYZER_VERSION = 2
+# v3 对齐服务端 SUB_DETECT_SCHEMA_VERSION=2（带先验并集修订）
+SUBTITLE_ANALYZER_VERSION = 3
 
 # τ_merge：并集区间合并的字幕间隙阈值（秒），与字幕分段阈值同值（拍板 D-7）
 UNION_MERGE_GAP_S = 1.0
