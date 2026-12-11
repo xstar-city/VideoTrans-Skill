@@ -332,6 +332,41 @@ class TestComputeUnionComponents(unittest.TestCase):
         self.assertEqual(subu.segment_frame_range(_seg('s', 5, 9)), (4, 8))
 
 
+class TestContainerDrivingSpans(unittest.TestCase):
+    """_container_driving_spans：容器帧域内完整驱动窗（镜像服务端窗过滤）。
+
+    无完整窗的容器由调用方跳过口型生成（TBDub 整容器显式拒属内容事实非
+    失败）；半重叠窗不算完整窗（计划/容器不匹配）。
+    """
+
+    def test_span_inside_container(self):
+        spans = [{'index': 0, 'f0': 10, 'f1': 30, 'n_frames': 21}]
+        got = vt._container_driving_spans(spans, 0, 40)
+        self.assertEqual([s['index'] for s in got], [0])
+
+    def test_no_span_in_container(self):
+        # 容器 [100,139] 内无窗：一处全前、一处全后 → 空
+        spans = [{'index': 0, 'f0': 0, 'f1': 20, 'n_frames': 21},
+                 {'index': 1, 'f0': 200, 'f1': 220, 'n_frames': 21}]
+        self.assertEqual(vt._container_driving_spans(spans, 100, 40), [])
+
+    def test_half_overlap_not_complete(self):
+        # 窗 [30,50] 与容器 [40,79] 半重叠 → 不算完整窗（服务端显式拒同口径）
+        spans = [{'index': 0, 'f0': 30, 'f1': 50, 'n_frames': 21}]
+        self.assertEqual(vt._container_driving_spans(spans, 40, 40), [])
+
+    def test_n_frames_fallback(self):
+        # 缺 n_frames 时按 f1-f0+1 推；窗口恰好贴容器两端算完整
+        spans = [{'index': 0, 'f0': 5, 'f1': 14}]
+        self.assertEqual(
+            [s['index'] for s in vt._container_driving_spans(spans, 5, 10)],
+            [0])
+
+    def test_bad_span_raises(self):
+        with self.assertRaises((KeyError, ValueError, TypeError)):
+            vt._container_driving_spans([{'index': 0}], 0, 40)
+
+
 class TestCutUnionContainers(unittest.TestCase):
     """cut_union_containers：t0=f0/25、n_frames、dst 命名、scale 透传。"""
 

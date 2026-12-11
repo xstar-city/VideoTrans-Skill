@@ -1332,6 +1332,58 @@ def _assemble_union_video(original_video: Path, final_audio: Path,
             pass
 
 
+def _container_driving_spans(spans: list[dict], clip_start: int,
+                             n_frames: int) -> list[dict]:
+    """返回完整落在容器帧域内的口型驱动窗（与 TBDub 容器入参同口径）。
+
+    镜像服务端 lipsync_stage.py generate_container 的容器窗过滤：窗全在
+    容器前/后 → 不归本容器；与容器边界半重叠 → 计划/容器不匹配，不算本
+    容器完整窗。返回空 = 容器无驱动窗（TBDub 会整容器显式拒，属误报）。
+    span 字段缺/坏抛异常，由调用方按「不跳过」处理（交服务端显式拒）。
+    """
+    clip_end = clip_start + n_frames - 1
+    result: list[dict] = []
+    for span in spans or []:
+        f0 = int(span['f0'])
+        n = int(span.get('n_frames') or (int(span['f1']) - f0 + 1))
+        if f0 + n - 1 < clip_start or f0 > clip_end:
+            continue
+        if f0 < clip_start or n_frames < (f0 - clip_start) + n:
+            continue
+        result.append(span)
+    return result
+
+
+def _union_fallback_erased_base(client, task_id: str, segments_dir: Path,
+                                ctx: dict, idx: int, comp: dict) -> Path | None:
+    """装配基底回退到已擦除容器（无口型容器时的共用路径）。
+
+    下载该分量已擦除容器 → 帧数复核；成功返回本地路径（调用方进 covered
+    并打自己的降级日志），失败（无擦除产物/下载失败/帧数不符）返回 None
+    （该容器保留原画面）。成功日志由调用方打——失败生成与无驱动窗跳过
+    两种语义的措辞不同。
+    """
+    erased_rel = ctx['erased'].get(idx)
+    if not erased_rel:
+        return None
+    fallback = (segments_dir / subu.SUBTITLE_DIRNAME / 'erased' /
+                Path(erased_rel).name)
+    try:
+        _atomic_download(client, task_id, erased_rel, local_path=fallback)
+        frames = lsu.count_video_frames(fallback)
+        if frames != comp['n_frames']:
+            raise RuntimeError(f"帧数 {frames} != {comp['n_frames']}")
+    except Exception as e:
+        print(f"  [警告] 兜底下载擦除容器失败（{e}）"
+              f"——该容器保留原画面")
+        try:
+            fallback.unlink()
+        except OSError:
+            pass
+        return None
+    return fallback
+
+
 def _lipsync_process_language_union(
         client, task_id: str, dest_dir: str, video_path: Path,
         segments_dir: Path, plan: dict, ctx: dict, code: str,
@@ -1342,10 +1394,11 @@ def _lipsync_process_language_union(
         keep_server_files: bool, use_gpu: bool) -> tuple[int, int, int]:
     """双开 4b/4c：逐容器逐语言生成口型版容器 + 三段式装配。
 
-    返回 (生成数, 幂等跳过数, 失败数)。整容器生成失败 → 装配基底回退已
-    擦除容器（宪法原则 18 无产物兜底）；擦除产物也无 → 原片基底（未覆盖
-    处理）并计入失败表。口型版容器幂等复用另需生成输入类别凭据
-    （segments/<lang>/lipsync/union-inputs.json）与本次一致。
+    返回 (生成数, 跳过数, 失败数)。跳过 = 幂等复用 + 无驱动窗容器（后者
+    不调 TBDub，装配同失败降级回退已擦除容器）。整容器生成失败 → 装配
+    基底回退已擦除容器（宪法原则 18 无产物兜底）；擦除产物也无 → 原片
+    基底（未覆盖处理）并计入失败表。口型版容器幂等复用另需生成输入类别
+    凭据（segments/<lang>/lipsync/union-inputs.json）与本次一致。
     """
     lang_segments = segments_dir / lang_dir_name
     plan_file = lsu.plan_path(segments_dir)
@@ -1379,6 +1432,30 @@ def _lipsync_process_language_union(
             span = span_by_index.get(span_idx) or {}
             tts_files.extend(lang_segments / f"{stem}.mp3"
                              for stem in span.get('stems') or [])
+
+        # 无驱动窗容器（纯字幕段并集分量，或口型窗被相邻分量吸收）：
+        # TBDub 整容器显式拒「容器内无任何完整驱动窗」= 内容事实非失败，
+        # 不调 TBDub、不进重试、不计失败；装配同失败降级回退已擦除容器。
+        try:
+            driving_spans = _container_driving_spans(
+                plan.get('spans') or [], comp['f0'], comp['n_frames'])
+        except (KeyError, TypeError, ValueError):
+            driving_spans = None  # span 字段坏：不跳过，交服务端显式拒
+        if driving_spans is not None and not driving_spans:
+            skipped_n += 1
+            name = containers[idx].name
+            fallback = _union_fallback_erased_base(
+                client, task_id, segments_dir, ctx, idx, comp)
+            # 兜底结果决定装配基底：擦除产物可用 → 已擦除容器；否则保留
+            # 原画面——只在其后打对应措辞，不预告未落地的基底
+            if fallback is not None:
+                print(f"  容器 {name} 无驱动窗，跳过口型生成"
+                      f"（装配用已擦除容器）")
+                covered.append((comp, fallback))
+            else:
+                print(f"  容器 {name} 无驱动窗且无可用擦除产物，跳过口型生成"
+                      f"（装配保留原画面）")
+            continue
 
         # 本次生成输入类别：擦除成功容器 → "erased"，否则原容器 → "original"
         input_category = 'erased' if idx in ctx['erased'] else 'original'
@@ -1511,27 +1588,12 @@ def _lipsync_process_language_union(
 
         failed_n += 1
         # 无产物兜底：已擦除容器作装配基底；无则原片基底（未覆盖处理）
-        erased_rel = ctx['erased'].get(idx)
-        if erased_rel:
-            fallback = (segments_dir / subu.SUBTITLE_DIRNAME / 'erased' /
-                        Path(erased_rel).name)
-            try:
-                _atomic_download(client, task_id, erased_rel,
-                                 local_path=fallback)
-                frames = lsu.count_video_frames(fallback)
-                if frames != comp['n_frames']:
-                    raise RuntimeError(
-                        f"帧数 {frames} != {comp['n_frames']}")
-                covered.append((comp, fallback))
-                print(f"  [降级] 容器 {containers[idx].name} 生成失败，"
-                      f"装配基底回退已擦除容器 {fallback.name}")
-            except Exception as e:
-                print(f"  [警告] 兜底下载擦除容器失败（{e}）"
-                      f"——该容器保留原画面")
-                try:
-                    fallback.unlink()
-                except OSError:
-                    pass
+        fallback = _union_fallback_erased_base(
+            client, task_id, segments_dir, ctx, idx, comp)
+        if fallback is not None:
+            covered.append((comp, fallback))
+            print(f"  [降级] 容器 {containers[idx].name} 生成失败，"
+                  f"装配基底回退已擦除容器 {fallback.name}")
 
     if not covered:
         if failed_n:
@@ -1830,7 +1892,14 @@ def _lipsync_generate(
                 failures.append((f"{label} ({code})", str(e)))
                 continue
 
-            entry = f"{label} ({code}): 生成 {gen} / 幂等跳过 {skip_n} / 失败 {fail_n}"
+            if union_ctx is not None:
+                # 并集跳过 = 幂等复用 + 无驱动窗容器（TBDub 整容器显式拒属
+                # 内容事实非失败，不再计失败，汇总归「跳过」）
+                entry = (f"{label} ({code}): 生成 {gen} / 跳过 {skip_n} / "
+                         f"失败 {fail_n}")
+            else:
+                entry = (f"{label} ({code}): 生成 {gen} / 幂等跳过 {skip_n} / "
+                         f"失败 {fail_n}")
             if fail_n:
                 unit = "容器" if union_ctx is not None else "span"
                 failures.append((f"{label} ({code})",
