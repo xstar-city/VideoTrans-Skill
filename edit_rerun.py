@@ -28,7 +28,7 @@
 | 改翻译指南    | 编辑 segments/{lang}/translation_guidelines.txt | 下载服务端指南对比，内容不一致    | 上传新指南；删除该语言目录下所有翻译 txt + TTS 产物 + combined/final，强制重新翻译 |
 | 删非语音片段   | 删除 segments/non_speech_vocal_events/{clip}.mp3 | 本地片段缺失               | 删除服务端对应片段 + 删除所有语言 final.mp3 触发重新混音                  |
 | 删残差噪音片段 | 删除 segments/asr_residual_noise/{clip}.mp3 | 本地片段缺失               | 删除服务端对应片段 + 删除所有语言 final.mp3 触发重新混音                  |
-| 句级变更联动口型 | 任何句级变更场景（改ASR文本/字幕、删ASR句、改译文/翻译字幕、替换合成音频、删句文本/音频、改翻译指南） | （随各场景自动执行） | 除既有删除外，同步删除该句所在 span 的口型片段：按 segments/lipsync/lipsync-plan.json 的 spans[].stems 定位 span → 删 segments/lipsync/{视频名}_span{NN}_hd.mp4 与各语言 segments/<语言>/lipsync/*_span{NN}.mp4（含同名 .report.md）；plan 不存在或该句不在任何 span → 跳过不报错（删ASR句/新增ASR/时长变更使句窗结构变更时，plan 由口型阶段按存档指纹自动判陈旧重分析，全部切片/片段作废）；本行删除仅本地，服务端口型副本靠生成后瘦身与归档清理 |
+| 句级变更联动口型 | 任何句级变更场景（改ASR文本/字幕、删ASR句、改译文/翻译字幕、替换合成音频、删句文本/音频、改翻译指南） | （随各场景自动执行） | 除既有删除外，同步删除该句所在 span 的口型片段：按 segments/lipsync/lipsync-plan.json 的 spans[].stems 定位 span → 删 segments/lipsync/{视频名}_span{NN}_hd.mp4 与各语言 segments/<语言>/lipsync/*_span{NN}.mp4（含同名 .report.md）；plan 不存在或该句不在任何 span → 跳过不报错（删ASR句/新增ASR/时长变更使句窗结构变更时，plan 由口型阶段按存档指纹自动判陈旧重分析，全部切片/片段作废）；本行删除仅本地，服务端口型副本靠生成后瘦身与归档清理。口型成片已存在时编辑重跑自动续开口型阶段精准刷新（容器幂等复用；2026-12-12 长久机制裁决） |
 
 处理完成后，服务端跳过整个 ASR 流程（人声分离、语音识别、残差噪音提取），直接从翻译步骤开始，
 仅重跑受影响的部分。

@@ -222,6 +222,35 @@ def build_lipsync_output_path(out_video: Path) -> Path:
     return out_video.with_name(out_video.stem + "_lipsync.mp4")
 
 
+def _lipsync_auto_refresh_outputs(video_data, target_codes) -> list:
+    """编辑重跑的口型成片自动刷新清单（2026-12-12 用户裁决：长久机制）。
+
+    编辑重跑时已存在的口型成片必须与最新音频保持同步（不留滞后交付物）：
+    返回各视频×语言中实际存在的口型成片路径列表（空 = 无需自动刷新）。
+    精准性由口型阶段内部既有幂等闸保证——归属计划复用、容器 mtime/输入
+    凭据复用、装配幂等——无句级变更近零成本，有变更仅失效容器重生成。
+    """
+    outputs = []
+    for video_path in video_data:
+        for lang in target_codes:
+            lipsync_out = build_lipsync_output_path(
+                build_translated_output_path(video_path, video_path, lang))
+            if lipsync_out.exists():
+                outputs.append(lipsync_out)
+    return outputs
+
+
+def _lipsync_should_auto_refresh(lipsync: bool, edit_rerun: bool,
+                                 outputs: list) -> bool:
+    """是否隐式续开口型阶段（门控真值，纯函数便于离线测试）。
+
+    三个条件同时成立才自动续开：编辑重跑（edit_rerun）、未显式 -l
+    （lipsync=False；显式开启照常走原路径）、口型成片已存在（outputs 非空，
+    口型成片不存在则不自动开口型，维持现状）。
+    """
+    return bool(outputs) and edit_rerun and not lipsync
+
+
 def build_subtitle_output_path(out_video: Path) -> Path:
     """构建字幕替换成片路径：在翻译成片 stem 后追加 `_sub`，恒为 `.mp4`。
 
@@ -2024,10 +2053,17 @@ def _should_delete_translated_video(detail: dict | None,
 
 def _need_compressed_upload(enable_visual_diarization: bool,
                             lipsync: bool,
-                            replace_sub: bool = False) -> bool:
+                            replace_sub: bool = False,
+                            lipsync_auto_outputs: list | None = None) -> bool:
     """Step 1 是否走压缩视频上传路径：-v / --lipsync / --replace-sub 任一开启
-    即上传压缩视频（替换原字幕需要压缩视频做字幕分析）。"""
-    return enable_visual_diarization or lipsync or replace_sub
+    即上传压缩视频（替换原字幕需要压缩视频做字幕分析）。
+
+    编辑重跑且口型成片已在（lipsync_auto_outputs 非空）= 隐式续开口型阶段：
+    该形态同样归入「需要压缩视频」口径（4a 计划若陈旧需重分析，分析源即
+    压缩视频；压缩件缺失/旧于原片时由 _lipsync_prepare_plan 现场压缩）。
+    """
+    return (enable_visual_diarization or lipsync or replace_sub
+            or bool(lipsync_auto_outputs))
 
 
 def _subtitle_analyze_source(data: dict, video_path: Path) -> Path:
@@ -3305,14 +3341,23 @@ def process_video_pipeline(
         raise ValueError(f"--burn-logo-image 水印图不存在: {burn_logo_image}")
     use_gpu = detect_gpu_available()
     gpu_status = "GPU 加速" if use_gpu else "CPU 模式"
-    # 上传路径选择：-v / --lipsync / --replace-sub 任一开启 → 上传压缩视频；
-    # 全都不开 → 只传 mp3
-    upload_compressed_video = _need_compressed_upload(
-        enable_visual_diarization, lipsync, replace_sub)
-    upload_mode = "上传视频" if upload_compressed_video else "上传音频"
-    _log(f"处理 {len(video_paths)} 个视频文件... ({upload_mode}; 音轨合并: {gpu_status})")
 
     target_codes = normalize_target_language_codes(targets)
+
+    # 编辑重跑的口型成片自动刷新清单（隐式续开口型阶段，2026-12-12 用户
+    # 裁决）：各视频×语言中已存在的口型成片；显式 -l 时置空（照常走原
+    # 路径，下方门控不重复触发）。
+    lipsync_auto_outputs = (
+        [] if lipsync or not edit_rerun
+        else _lipsync_auto_refresh_outputs(video_paths, target_codes))
+
+    # 上传路径选择：-v / --lipsync / --replace-sub 任一开启 → 上传压缩视频；
+    # 编辑重跑且口型成片已在（隐式续开口型）同样按「需压缩视频」口径计入
+    # （4a 计划若陈旧需重分析，分析源即压缩视频）；全都不开 → 只传 mp3
+    upload_compressed_video = _need_compressed_upload(
+        enable_visual_diarization, lipsync, replace_sub, lipsync_auto_outputs)
+    upload_mode = "上传视频" if upload_compressed_video else "上传音频"
+    _log(f"处理 {len(video_paths)} 个视频文件... ({upload_mode}; 音轨合并: {gpu_status})")
 
     pipeline_start = time.perf_counter()
     step_start = time.perf_counter()
@@ -3766,7 +3811,17 @@ def process_video_pipeline(
     # 并行版同样在重叠开始前一次性同步，两分支都读到一致本地状态。
     _sync_before_mux(video_data, skipped_videos, server_url, task_id_dir)
 
-    if lipsync:
+    # 编辑重跑 × 口型成片已在：隐式续开口型阶段（2026-12-12 用户裁决，
+    # 长久机制——口型交付物必须与最新音频同步，不留滞后成片）。精准性由
+    # 阶段内部既有幂等闸保证（plan 复用/容器复用/装配幂等）；口型成片
+    # 不存在则不自动开口型，维持现状。
+    if _lipsync_should_auto_refresh(lipsync, edit_rerun,
+                                    lipsync_auto_outputs):
+        _log("[编辑重跑] 检测到口型成片 "
+             + '、'.join(p.name for p in lipsync_auto_outputs)
+             + "，自动续开口型阶段精准刷新（幂等复用未变部分，仅重做失效容器）")
+    if lipsync or _lipsync_should_auto_refresh(lipsync, edit_rerun,
+                                               lipsync_auto_outputs):
         # ── 并行编排：Thread B（本地 CPU 旁路，Step 3 成片烧录）∥ 主线程
         #    （远程 GPU 串行队列，Step 4a 口型分析）——重叠点 1。
         #    分析完成且 Thread B join（成片就绪）后再驱动 4b/4c 生成与装配。
