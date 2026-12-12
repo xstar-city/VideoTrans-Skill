@@ -19,6 +19,7 @@
 
 import atexit
 import os
+import secrets
 import time
 from pathlib import Path
 from typing import Optional
@@ -41,6 +42,50 @@ DEFAULT_SCHEDULER_TOKEN = os.environ.get(
 _QUEUE_RETRY_SECONDS = 5.0
 # 连接调度器连续失败上限：排队途中网络抖动不终止等待，连续超过此次数才判定调度器不可达
 _MAX_SCHEDULER_CONNECT_FAILURES = 3
+
+# ─── 客户端 key（监控面板凭据，纯登记与展示，不参与鉴权/调度决策）──
+# 优先级：环境变量 VT_CLIENT_KEY > 本地持久化文件 > 首次生成（secrets.token_urlsafe(24)）。
+# 持久化路径：%USERPROFILE%/.videotrans/client_key.txt（Windows）/
+#            ~/.videotrans/client_key.txt（其他平台），保证同一用户跨任务 key 稳定，
+#            从而在调度器监控面板 /dashboard?key= 看到自己全部历史任务。
+_CLIENT_KEY_FILENAME = "client_key.txt"
+_CLIENT_KEY_DIRNAME = ".videotrans"
+
+
+def client_key_path() -> Path:
+    """客户端 key 持久化文件路径（$HOME/.videotrans/client_key.txt）。"""
+    return Path.home() / _CLIENT_KEY_DIRNAME / _CLIENT_KEY_FILENAME
+
+
+def get_client_key() -> str:
+    """获取客户端 key（稳定值，首次调用时生成并持久化）。
+
+    优先级：环境变量 VT_CLIENT_KEY > 本地文件 > 首次生成。
+    生成时打印一行说明（含存放路径），避免用户困惑「这个 key 从哪来」。
+    """
+    env_key = os.environ.get("VT_CLIENT_KEY", "").strip()
+    if env_key:
+        return env_key
+
+    path = client_key_path()
+    try:
+        if path.exists():
+            stored = path.read_text(encoding="utf-8").strip()
+            if stored:
+                return stored
+    except OSError:
+        pass  # 读失败按未生成处理（下面重新生成）
+
+    key = secrets.token_urlsafe(24)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(key, encoding="utf-8")
+        print(f"首次运行：已生成客户端 key 并保存到 {path}"
+              f"（监控面板凭据，可用环境变量 VT_CLIENT_KEY 覆盖）")
+    except OSError as e:
+        # 落盘失败不阻断：本次仍用临时 key，监控面板仅本次任务可见
+        print(f"[警告] 客户端 key 无法保存到 {path}：{e}（本次任务使用临时 key）")
+    return key
 
 
 def normalize_server_url(server: str, port: int = 8000) -> str:
@@ -210,7 +255,8 @@ class RemoteScriptClient:
     """通用远程脚本执行客户端"""
 
     def __init__(self, base_url: str, api_key: Optional[str] = None,
-                 timeout: tuple[float, float] | float = (30, 300)):
+                 timeout: tuple[float, float] | float = (30, 300),
+                 client_key: Optional[str] = None):
         """
         参数:
             base_url: 服务端地址，如 "http://<ServerIP>:8000"
@@ -221,10 +267,22 @@ class RemoteScriptClient:
                                         （跨公网瞬时延迟较常见，太小容易误判断开）
                        read_timeout: 等待响应的超时（秒），默认 300s
                      - 单个数字: 同时用于连接和读取（兼容旧用法）
+            client_key: 可选，客户端 key（监控面板过滤凭据）；不传则取
+                        get_client_key()（环境变量 / 本地持久化 / 首次生成）。
         """
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
         self.timeout = timeout
+        # 惰性求值：只有真正发起 upload/run 时才生成/读取 key，
+        # 避免仅做探测（check_server 等）的调用方被写入本地文件
+        self._client_key = client_key
+
+    @property
+    def client_key(self) -> str:
+        """客户端 key（首次访问时解析：环境变量 > 本地持久化 > 生成）。"""
+        if not self._client_key:
+            self._client_key = get_client_key()
+        return self._client_key
 
     def _headers(self) -> dict:
         """构建请求头"""
@@ -311,6 +369,8 @@ class RemoteScriptClient:
             params["task_id"] = task_id
         if dest_path:
             params["dest_path"] = dest_path
+        # 客户端 key 随上传登记到节点（纯登记，供调度器监控面板按 key 过滤）
+        params["client_key"] = self.client_key
 
         with open(file_path, "rb") as f:
             resp = requests.post(
@@ -339,6 +399,7 @@ class RemoteScriptClient:
         params = {}
         if task_id:
             params["task_id"] = task_id
+        params["client_key"] = self.client_key
 
         resp = requests.post(
             f"{self.base_url}/upload",
@@ -376,6 +437,7 @@ class RemoteScriptClient:
         body = {
             "script": script,
             "args": args,
+            "client_key": self.client_key,
         }
         if task_id:
             body["task_id"] = task_id

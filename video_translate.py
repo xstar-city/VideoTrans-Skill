@@ -4139,6 +4139,16 @@ def main():
         print(f"[错误] {e}")
         sys.exit(1)
 
+    # 分配成功后给出带 client key 的监控面板地址（只看自己的任务与节点状态）。
+    # key 由 remote_client.get_client_key() 解析（环境变量 VT_CLIENT_KEY > 本地
+    # 持久化 > 首次生成），与随后上传/run 携带的是同一个 key。
+    # --local 直连不经调度器，无监控面板，跳过。
+    if not args.local:
+        from remote_client import DEFAULT_SCHEDULER_URL, get_client_key
+        _client_key = get_client_key()
+        print(f"监控面板: {DEFAULT_SCHEDULER_URL.rstrip('/')}/dashboard?key={_client_key}"
+              f"（本任务实时状态与历史）")
+
     try:
         process_video_pipeline(
             video_paths,
