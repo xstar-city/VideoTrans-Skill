@@ -3,9 +3,11 @@
 
 覆盖（离线部分不跑 ffmpeg；烧录/装配部分跑真 ffmpeg，自造纯色视频）：
 - parse_srt / load_style_meta 解析与校验
-- anchor_for_cue 条目↔轨迹时间重叠匹配、联合包络、±1 帧容差、退化盒、scale
+- anchor_for_cue 条目↔轨迹时间重叠匹配、联合包络、±1 帧容差、退化盒、
+  scale、包络 ± buffer 外扩（擦除掩蔽）
 - 字体解析：静态优先 / VF 字重挂载 / 缺字形回退告警 / 目录兜底
-- 排版：高度锁定 / 宽度自然舒展换行 / 行数上限收缩下限 / 复杂脚本整段
+- 排版：包络高均分 / 宽度自然舒展换行 / 行数上限收缩下限 / 复杂脚本整段
+- 擦除掩蔽显示窗外延：_extend_cue_windows 时间外扩与相邻对分钳制
 - 渲染层：全帧尺寸 / 水平画面居中 / 垂直底对齐包络底 / 填充色
 - burn_subtitles：帧数保持 / 时间窗精确 / 音轨透传 / 空文本与无轨迹告警
 - assemble_subtitled_video：铺段拼接 + 跨段 cue 双段各烧
@@ -228,7 +230,8 @@ class TestAnchorForCue(unittest.TestCase):
             {'index': 1, 'start_ms': 1000, 'end_ms': 2000, 'text': 'x'})
         self.assertIsNotNone(anchor)
         box, style = anchor
-        self.assertEqual(box, (200.0, 300.0, 440.0, 336.0))
+        # 擦除掩蔽：包络 ± buffer（x 20 / y 15）× scale(1)
+        self.assertEqual(box, (180.0, 285.0, 460.0, 351.0))
         self.assertEqual(style['px_height'], 40.0)
 
     def test_no_overlap_returns_none(self):
@@ -255,27 +258,41 @@ class TestAnchorForCue(unittest.TestCase):
         r = make_renderer(meta)
         box, style = r.anchor_for_cue(
             {'index': 1, 'start_ms': 1100, 'end_ms': 1600, 'text': 'x'})
-        # 联合包络：x [180,500]、y [250,336]
-        self.assertEqual(box, (180.0, 250.0, 500.0, 336.0))
+        # 联合包络：x [180,500]、y [250,336]（未外扩前）；擦除掩蔽外扩
+        # buffer 后 x [160,520]、y [235,351]
+        self.assertEqual(box, (160.0, 235.0, 520.0, 351.0))
         # style 取首个带 style 的轨迹（t-001 有、t-002 无）
         self.assertEqual(style['px_height'], 40.0)
 
     def test_degenerate_box_returns_none(self):
+        # 擦除掩蔽外扩后仍退化：包络整体在画面左外侧（x1 外扩后仍为负，
+        # clamp 后宽度 ≤1px）
         meta = json.loads(json.dumps(META))
-        meta['tracks'][0]['envelope'] = [-50.0, -10.0, 300.0, 336.0]
+        meta['tracks'][0]['envelope'] = [-100.0, -60.0, 300.0, 336.0]
         r = make_renderer(meta)
         self.assertIsNone(r.anchor_for_cue(
             {'index': 1, 'start_ms': 1000, 'end_ms': 2000, 'text': 'x'}))
 
     def test_scale_double(self):
-        # 分析分辨率减半 → scale=2，包络翻倍（取仍在画面内的包络）
+        # 分析分辨率减半 → scale=2；包络 ± buffer 后 ×2（取仍在画面内的）
         meta = json.loads(json.dumps(META))
         meta['analyze_size'] = [320, 180]
         meta['tracks'][0]['envelope'] = [100.0, 220.0, 150.0, 168.0]
         r = make_renderer(meta, w=640, h=360)
         box, _ = r.anchor_for_cue(
             {'index': 1, 'start_ms': 1000, 'end_ms': 2000, 'text': 'x'})
-        self.assertEqual(box, (200.0, 300.0, 440.0, 336.0))
+        # x [(100-20)×2, (220+20)×2]；y [(150-15)×2, (168+15)×2→clamp 360]
+        self.assertEqual(box, (160.0, 270.0, 480.0, 360.0))
+
+    def test_buffer_clamped_to_frame(self):
+        # 擦除掩蔽外扩贴画面边时仍被 clamp 进画面
+        meta = json.loads(json.dumps(META))
+        meta['tracks'][0]['envelope'] = [5.0, 200.0, 10.0, 350.0]
+        r = make_renderer(meta)
+        box, _ = r.anchor_for_cue(
+            {'index': 1, 'start_ms': 1000, 'end_ms': 2000, 'text': 'x'})
+        # x0 = 5-20 → clamp 0；y1 = 350+15 → clamp 360
+        self.assertEqual(box, (0.0, 0.0, 220.0, 360.0))
 
     def test_render_cfg_font_px_lock(self):
         r = make_renderer()
@@ -297,6 +314,78 @@ class TestAnchorForCue(unittest.TestCase):
         self.assertEqual(cfg['color'], '#FFFFFF')
         self.assertEqual(cfg['stroke_px'], 3)
         self.assertEqual(cfg['weight'], 'regular')
+
+
+# ============================================================
+# 擦除掩蔽：显示窗外延（_extend_cue_windows）
+# ============================================================
+
+class TestExtendCueWindows(unittest.TestCase):
+    # 25fps 时 pad = 8 帧 = 320ms
+    FPS = 25.0
+
+    @staticmethod
+    def _entries(*pairs):
+        return [{'index': i + 1, 'start_ms': s, 'end_ms': e, 'text': t}
+                for i, (s, e, t) in enumerate(pairs)]
+
+    def test_full_extend_when_gap_ample(self):
+        # 单条 + duration 充裕：前后各延 320ms
+        entries = self._entries((1000, 2000, '甲'))
+        sr._extend_cue_windows(entries, self.FPS, 10.0)
+        self.assertEqual(entries[0]['start_ms'], 680)
+        self.assertEqual(entries[0]['end_ms'], 2320)
+
+    def test_gap_short_midpoint_split_no_overlap(self):
+        # 间隙 200ms < 2×320：两窗在原边界中点 2100ms 对分，不重叠
+        entries = self._entries((1000, 2000, '甲'), (2200, 3000, '乙'))
+        sr._extend_cue_windows(entries, self.FPS, 10.0)
+        self.assertEqual((entries[0]['start_ms'], entries[0]['end_ms']),
+                         (680, 2100))
+        self.assertEqual((entries[1]['start_ms'], entries[1]['end_ms']),
+                         (2100, 3320))
+
+    def test_never_narrower_than_original(self):
+        # 相邻原窗已重叠（中点落在原窗内）：新窗不缩于原窗
+        entries = self._entries((1000, 3000, '甲'), (2500, 3500, '乙'))
+        sr._extend_cue_windows(entries, self.FPS, 10.0)
+        self.assertEqual((entries[0]['start_ms'], entries[0]['end_ms']),
+                         (680, 3000))
+        self.assertEqual((entries[1]['start_ms'], entries[1]['end_ms']),
+                         (2500, 3820))
+
+    def test_zero_and_duration_clamp(self):
+        # 起点钳到 0、终点钳到 duration（0.6s=600ms 真绑定钳制：820 钳到 600）
+        entries = self._entries((100, 500, '甲'))
+        sr._extend_cue_windows(entries, self.FPS, 0.6)
+        self.assertEqual(entries[0]['start_ms'], 0)
+        self.assertEqual(entries[0]['end_ms'], 600)
+
+    def test_unsorted_input_no_overlap(self):
+        # 非升序输入（parse_srt 不校验时间序）：内部排序后中点对分，
+        # 任意两非空 cue 窗口不重叠
+        entries = self._entries(
+            (3000, 3500, '丙'), (1000, 2000, '甲'), (2200, 2800, '乙'))
+        sr._extend_cue_windows(entries, self.FPS, 10.0)
+        wins = sorted(
+            (e['start_ms'], e['end_ms'])
+            for e in entries if (e.get('text') or '').strip())
+        for (_, end), (next_start, _) in zip(wins, wins[1:]):
+            self.assertLessEqual(end, next_start,
+                                 f'窗口重叠：{wins}')
+
+    def test_empty_text_not_extended_nor_blocking(self):
+        # 空文本条目不外延、不挡道；两侧非空条目按彼此间距外延（跨过
+        # 空条目所在窗口）
+        entries = self._entries(
+            (1000, 1500, '甲'), (1550, 1600, ''), (2500, 3000, '乙'))
+        sr._extend_cue_windows(entries, self.FPS, 10.0)
+        self.assertEqual((entries[0]['start_ms'], entries[0]['end_ms']),
+                         (680, 1820))
+        self.assertEqual((entries[1]['start_ms'], entries[1]['end_ms']),
+                         (1550, 1600))  # 空条目原样
+        self.assertEqual((entries[2]['start_ms'], entries[2]['end_ms']),
+                         (2180, 3320))
 
 
 # ============================================================
@@ -402,42 +491,43 @@ class TestWrapAndFit(unittest.TestCase):
         units = sr._wrap_units('甲\n乙')
         self.assertIn(('\n', 'newline'), units)
 
-    def test_height_lock_no_shrink_with_lines(self):
-        # 规范 1：多行同字号，不按行数均分
-        cfg = {'font_px': 40.0, 'weight': 'regular'}
-        text = '这是一条需要换行显示的中文长句内容'
-        fit = self.r._fit_text_layout(self.draw, text, 576.0, 36.0, cfg)
+    def test_fallback_multi_line_division(self):
+        # 擦除掩蔽：字号走包络高均分——两行时 line_h = 补丁高 / 2、
+        # size = line_h × 0.8（不再按墨迹高度锁定）
+        cfg = {'weight': 'regular'}
+        text = '这是一条需要换行显示的中文长句内容' * 2  # 32 字
+        fit = self.r._fit_text_layout(self.draw, text, 576.0, 80.0, cfg)
         self.assertIsNotNone(fit)
         lines, line_h, size = fit
-        self.assertEqual(size, 40)  # 高度锁定不缩
-        self.assertEqual(line_h, 48.0)  # 规范 5：行距 = 字号 × 1.2
+        self.assertEqual(line_h, 40.0)
+        self.assertEqual(size, 32)
         self.assertEqual(len(lines), 2)
         self.assertLessEqual(len(lines), 2)
 
     def test_width_natural_wrap(self):
         # 规范 2：换行宽度 = wrap_w（画面 90%），行宽不超
-        cfg = {'font_px': 40.0, 'weight': 'regular'}
+        cfg = {'weight': 'regular'}
         text = '这是一条需要换行显示的中文长句内容'
-        lines, _, _ = self.r._fit_text_layout(self.draw, text, 576.0, 36.0, cfg)
+        lines, _, _ = self.r._fit_text_layout(self.draw, text, 576.0, 80.0, cfg)
         for line in lines:
             self.assertLessEqual(sum(seg[2] for seg in line), 576.0 + 1e-6)
 
-    def test_overflow_shrinks_to_min_then_none(self):
-        # 规范 4：40 字（4 行）→ 收缩到 2 行内；60+ 字缩到下限仍放不下 → None
-        cfg = {'font_px': 40.0, 'weight': 'regular'}
-        text40 = '汉' * 40
-        fit = self.r._fit_text_layout(self.draw, text40, 576.0, 36.0, cfg)
+    def test_overflow_shrinks_then_none(self):
+        # 规范 4：2 行内自适应；缩至 min_font_ratio 下限仍放不下 → None
+        cfg = {'weight': 'regular'}
+        fit = self.r._fit_text_layout(
+            self.draw, '汉' * 100, 576.0, 36.0, cfg)
         self.assertIsNotNone(fit)
-        lines, _, size = fit
+        lines, line_h, size = fit
         self.assertEqual(len(lines), 2)
-        self.assertLess(size, 40)
-        self.assertGreaterEqual(size, int(40 * 0.6))
-        text70 = '汉' * 70
+        self.assertEqual(line_h, 18.0)  # box_h / max_lines
+        self.assertLess(size, 14)       # 已按 min_font_ratio 收缩
         self.assertIsNone(
-            self.r._fit_text_layout(self.draw, text70, 576.0, 36.0, cfg))
+            self.r._fit_text_layout(
+                self.draw, '汉' * 200, 576.0, 36.0, cfg))
 
     def test_legacy_mode_without_font_px(self):
-        # 无 font_px（探针失败）：包络高均分旧几何兜底
+        # 无 font_px（擦除掩蔽后的唯一路径）：包络高均分几何
         cfg = {}
         fit = self.r._fit_text_layout(
             self.draw, '你好世界', 576.0, 80.0, cfg)
@@ -449,9 +539,9 @@ class TestWrapAndFit(unittest.TestCase):
 
     def test_single_unit_too_wide_returns_none_at_size(self):
         # 复杂脚本单 run 超宽：该字号放不下（交缩字号），不拆 run
-        cfg = {'font_px': 40.0, 'weight': 'regular'}
+        cfg = {'weight': 'regular'}
         long_ar = 'مرحبا' * 40  # 单 run 超宽
-        fit = self.r._fit_text_layout(self.draw, long_ar, 576.0, 36.0, cfg)
+        fit = self.r._fit_text_layout(self.draw, long_ar, 200.0, 36.0, cfg)
         # 缩到下限仍单 run 超宽 → None（跳过并告警由 render 层兜）
         self.assertIsNone(fit)
 
@@ -477,12 +567,25 @@ class TestRenderLayer(unittest.TestCase):
         # 规范 3：水平画面居中
         cx = (bbox[0] + bbox[2]) / 2
         self.assertAlmostEqual(cx, 320.0, delta=8)
-        # 规范 3：垂直底对齐包络底（y1=336）：行盒底 = y1，墨迹因字体
-        # 度量 + 描边 + 底影自然下沉数像素（与服务端参考实现同式，
-        # 效果对齐）；锚点在包络底而非包络中段
-        self.assertGreaterEqual(bbox[3], 330)
-        self.assertLessEqual(bbox[3], 348)
-        self.assertLess(bbox[1], 320)
+        # 擦除掩蔽：短文本单行、n=1 档放不下（字号大换两行）→ 落 n=2 档
+        # 以半高字号单行放下，块竖向居中于补丁（不再整块贴底留上裸带）
+        box = (200.0, 200.0, 440.0, 300.0)  # box_h=100
+        text = '你好世界你好世界你好'  # 10 字：n=1 size 80 换两行、n=2 size 40 单行
+        from PIL import Image, ImageDraw
+        cfg = self.r._render_cfg(self.style)
+        cfg.pop('font_px', None)  # 镜像 render() 的擦除掩蔽 pop，走均分分支
+        fit = self.r._fit_text_layout(
+            ImageDraw.Draw(Image.new('RGB', (640, 360))), text,
+            int(640 * 0.9), 100.0, cfg)
+        self.assertIsNotNone(fit)
+        lines, line_h, _size = fit
+        self.assertEqual(len(lines), 1)
+        self.assertEqual(line_h, 50.0)  # box_h / 2 → 半高字号单行
+        img2, _ = self.r.render(text, box, self.style)
+        bbox2 = img2.getchannel('A').getbbox()
+        # 居中：墨迹竖直中心 ≈ 补丁中线 y0 + box_h/2 = 250（贴底则 ≈275）
+        center_y = (bbox2[1] + bbox2[3]) / 2
+        self.assertAlmostEqual(center_y, 250.0, delta=15)
 
     def test_fill_color_white(self):
         img, _ = self.r.render('你好世界', self.box, self.style)
@@ -507,7 +610,8 @@ class TestRenderLayer(unittest.TestCase):
         self.assertAlmostEqual(cx, 320.0, delta=8)
 
     def test_overflow_returns_none_with_warning(self):
-        img, warns = self.r.render('汉' * 70, self.box, self.style)
+        # 擦除掩蔽后走包络高均分兜底：超长文本缩至下限仍超 max_lines → None
+        img, warns = self.r.render('汉' * 200, self.box, self.style)
         self.assertIsNone(img)
         self.assertEqual(len(warns), 1)
         self.assertIn('放不下', warns[0])

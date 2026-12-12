@@ -33,6 +33,17 @@ D:\\BaiduSyncdisk\\Code\\Python\\Shared\\Vision\\SubtitleStyle\\README.md）：
      SRT 条目时间
 ====  ==============================================================
 
+擦除掩蔽（2026-12-12 增改，覆盖规范 1 / 3 / 9 的字面口径）：擦除补丁 =
+轨迹包络 ± buffer（ERASE_COVER_BUFFER_X/Y，镜像字幕服务
+SUB_TRACK_BUFFER 20/15 分析 px）× scale，时间 = 轨迹区间 ± pad 帧
+（ERASE_COVER_PAD_FRAMES=8，镜像 SUB_TRACK_PAD_FRAMES）。贴字两轴
+放大到盖满补丁——① 锚 box 取包络外扩后的补丁矩形（anchor_for_cue）；
+② 字号弃用墨迹高度锁定（font_px），改按补丁高均分（_fit_text_layout
+的包络高均分分支，行高 × 行数 = 补丁高），实际行数不足档位时块竖向
+居中于补丁（恰满时铺满；规范 3 垂直底锚相应改为居中，恰满时等价）；③ 显示窗前后各延 pad 帧
+（_extend_cue_windows，相邻非空 cue 中点对分防叠字，空条目不挡道）。
+目的：擦除补丁整个压在字幕底下，掩盖贴回跳变。
+
 输入契约：
 - 渲染 SRT：时间跨度 = 原字幕时间、文本 = 译文（规范 9）。⚠ 其精确形态
   待窗口B定稿（「渲染就绪 SRT」）——当前按普通 SRT 对接，条目与
@@ -107,6 +118,14 @@ RENDER_RULES_DEFAULTS = {
     'default_stroke_px': 3,
     'default_stroke_color': '#000000',
 }
+
+# 擦除掩蔽（2026-12-12 拍板）：目标字幕放大盖住擦除补丁，掩盖贴回跳变。
+# 数值镜像字幕服务擦除侧 default_params.py（SUB_TRACK_PAD_FRAMES /
+# SUB_TRACK_BUFFER_X / SUB_TRACK_BUFFER_Y，一期轨迹精准 mask 口径）——
+# 服务端改值须同步此处。
+ERASE_COVER_PAD_FRAMES = 8   # 显示窗时间外扩（帧，前后各延）
+ERASE_COVER_BUFFER_X = 20    # 擦除补丁水平外扩（分析分辨率 px）
+ERASE_COVER_BUFFER_Y = 15    # 擦除补丁垂直外扩（分析分辨率 px）
 
 # 复杂脚本（整 run 绘制保整形，换行不拆；规范 6）
 COMPLEX_SCRIPTS = frozenset({'arabic', 'devanagari', 'thai', 'hebrew'})
@@ -553,8 +572,8 @@ class SubtitleLayerRenderer:
         匹配 = 轨迹毫秒窗与 cue 毫秒窗重叠（±1 帧容差）。命中多条
         （堆叠 / 窗口内更替）取**联合包络**；style 取首个带 style 的轨迹
         （02 契约「多轨迹共现」口径；窗口级并集——比服务端逐帧重算更稳，
-        堆叠轨迹进出窗口不中途跳位）。包络 × scale 换算并 clamp 进画面，
-        退化盒（宽/高 ≤1px）视为无锚。
+        堆叠轨迹进出窗口不中途跳位）。包络 ± buffer 外扩后 × scale 换算并
+        clamp 进画面（擦除掩蔽），退化盒（宽/高 ≤1px）视为无锚。
         """
         tol = round(1000.0 / self.fps)
         cs, ce = int(cue['start_ms']), int(cue['end_ms'])
@@ -566,10 +585,14 @@ class SubtitleLayerRenderer:
         if not matched:
             return None
         envs = [t['envelope'] for t in matched]
-        x0 = min(float(e[0]) for e in envs) * self.scale
-        x1 = max(float(e[1]) for e in envs) * self.scale
-        y0 = min(float(e[2]) for e in envs) * self.scale
-        y1 = max(float(e[3]) for e in envs) * self.scale
+        # 擦除掩蔽：包络四边外扩 buffer——锚 box 即擦除补丁矩形，
+        # 贴字块据此盖满补丁，补丁边缘不裸露。
+        buf_x = ERASE_COVER_BUFFER_X * self.scale
+        buf_y = ERASE_COVER_BUFFER_Y * self.scale
+        x0 = min(float(e[0]) for e in envs) * self.scale - buf_x
+        x1 = max(float(e[1]) for e in envs) * self.scale + buf_x
+        y0 = min(float(e[2]) for e in envs) * self.scale - buf_y
+        y1 = max(float(e[3]) for e in envs) * self.scale + buf_y
         x0, y0 = max(0.0, x0), max(0.0, y0)
         x1 = min(float(self.frame_w), x1)
         y1 = min(float(self.frame_h), y1)
@@ -861,14 +884,18 @@ class SubtitleLayerRenderer:
                style: Optional[dict]) -> tuple[Optional[Image.Image], list[str]]:
         """把一条文本渲染成全帧 RGBA 贴字层——规范 3 / 8 的绘制载体。
 
-        水平画面居中（center_x）；垂直底对齐包络底（top = box 底 y1 −
-        行高 × 行数）；填充 = cfg.color、描边宽 = cfg.stroke_px、描边色 =
-        cfg.stroke_color、底影 = (shadow_px 偏移, default_stroke_color)。
+        水平画面居中（center_x）；填充 = cfg.color、描边宽 = cfg.stroke_px、
+        描边色 = cfg.stroke_color、底影 = (shadow_px 偏移,
+        default_stroke_color)。（擦除掩蔽：box = 包络 ± buffer 的擦除
+        补丁，字号按补丁高均分、块竖向居中于补丁（恰满时铺满））
         放不下（缩至下限仍超行数）返回 (None, 告警)。
         """
         x0, y0, x1, y1 = box
         box_h = y1 - y0
         cfg = self._render_cfg(style)
+        # 擦除掩蔽：弃用墨迹高度锁定（font_px），字号改按补丁高均分
+        # ——行数恰满时行高×行数=补丁高；不足时 render 竖向居中补丁。
+        cfg.pop('font_px', None)
         wrap_w = int(self.frame_w * self.rules['wrap_width_ratio'])
         center_x = self.frame_w / 2.0
         img = Image.new('RGBA', (self.frame_w, self.frame_h), (0, 0, 0, 0))
@@ -885,8 +912,11 @@ class SubtitleLayerRenderer:
         fill = _hex_to_rgb(cfg['color'], (255, 255, 255))
         stroke_color = _hex_to_rgb(cfg['stroke_color'], (0, 0, 0))
         shadow_color = _hex_to_rgb(cfg['shadow_color'], (0, 0, 0))
-        # 垂直底对齐：整块文本底缘贴包络底（规范 3）
-        top = y1 - int(round(line_h * len(lines)))
+        # 擦除掩蔽：文本块竖向居中于补丁——行数恰满时铺满（top=y0），
+        # 实际行数少于档位时对称居中，不再整块贴底留整条上裸带。
+        # 防御性下钳：块高超 box（_fit_text_layout 残留 font_px 分支
+        # 多行、生产不可达）时块顶不出补丁上沿。
+        top = max(y0, y0 + int(round((box_h - line_h * len(lines)) / 2.0)))
         for j, segments in enumerate(lines):
             total_w = sum(seg[2] for seg in segments)
             tx = center_x - total_w / 2.0
@@ -923,6 +953,40 @@ def _overlay_chain(base_label: str, png_input_start: int,
             f"{max(0.0, a):.3f},{b:.3f})'[ov{k}]")
         cur = f"ov{k}"
     return parts, cur
+
+
+def _extend_cue_windows(entries: list[dict], fps: float,
+                         duration_s: float) -> None:
+    """擦除掩蔽：非空 cue 显示窗前后各外延 pad 帧，盖住擦除 mask 的
+    时间外扩（轨迹区间 ±pad 帧）——原窗边界处补丁裸露的跳变被字幕
+    盖住。
+
+    钳制：起点不早于 0、终点不晚于 duration_s；与相邻**非空** cue
+    不重叠——间隙不足 2×pad 时按两窗原边界中点对分。空文本条目既不
+    外延也不挡道（它本来不渲染，盖住其窗口区正是目的）。新窗永不
+    缩窄于原窗。内部按 start_ms 升序排序处理，不依赖 SRT 文件序
+    （parse_srt 不校验时间序）。原地改写 start_ms / end_ms。
+    """
+    pad_ms = round(ERASE_COVER_PAD_FRAMES * 1000.0 / max(fps, 1e-6))
+    dur_ms = round(float(duration_s) * 1000.0) if duration_s else None
+    rendered = [e for e in entries if (e.get('text') or '').strip()]
+    rendered.sort(key=lambda e: int(e['start_ms']))
+    orig = [(int(e['start_ms']), int(e['end_ms'])) for e in rendered]
+    for i, cue in enumerate(rendered):
+        start, end = orig[i]
+        new_start = start - pad_ms
+        if i > 0:
+            prev_end = orig[i - 1][1]
+            new_start = max(new_start, (prev_end + start) // 2)
+        new_start = max(0, min(start, new_start))
+        new_end = end + pad_ms
+        if i + 1 < len(rendered):
+            next_start = orig[i + 1][0]
+            new_end = min(new_end, (end + next_start) // 2)
+        if dur_ms is not None:
+            new_end = min(new_end, dur_ms)
+        new_end = max(end, new_end)
+        cue['start_ms'], cue['end_ms'] = new_start, new_end
 
 
 def _collect_cue_layers(renderer: SubtitleLayerRenderer, entries: list[dict],
@@ -1014,6 +1078,7 @@ def burn_subtitles(video_in, srt, style_meta, fonts_dir, out_path,
         count_video_frames(video_in) / (info['fps'] or 25.0))
     has_audio = probe_has_audio(video_in)
     renderer = SubtitleLayerRenderer(meta, frame_w, frame_h, fonts_dir)
+    _extend_cue_windows(entries, meta['analyze_fps'], duration)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='subburn_') as td:
         tmpdir = Path(td)
@@ -1139,6 +1204,7 @@ def assemble_subtitled_video(segment_videos, segment_starts_s, srt,
     meta = load_style_meta(style_meta)
     entries = parse_srt(_read_text_source(srt))
     renderer = SubtitleLayerRenderer(meta, frame_w, frame_h, fonts_dir)
+    _extend_cue_windows(entries, meta['analyze_fps'], expect_duration)
 
     out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1314,6 +1380,7 @@ def assemble_splice_subtitled(
     meta = load_style_meta(style_meta)
     entries = parse_srt(_read_text_source(srt))
     renderer = SubtitleLayerRenderer(meta, out_w, out_h, fonts_dir)
+    _extend_cue_windows(entries, meta['analyze_fps'], duration)
 
     out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
