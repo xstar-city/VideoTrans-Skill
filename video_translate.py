@@ -261,17 +261,88 @@ def build_subtitle_output_path(out_video: Path) -> Path:
     return out_video.with_name(out_video.stem + "_sub.mp4")
 
 
+# 静默心跳阈值（秒）：服务端连续无新输出达到该时长，客户端打一行心跳。
+_SILENT_HEARTBEAT_SECONDS = 60.0
+# 非「正在运行的阶段」的 >>> 行关键字：状态/收尾行不当作阶段名。
+_HEARTBEAT_STAGE_EXCLUDE_KW = (
+    '取消', '跳过', 'ERROR', 'WARN', '编辑重跑', '任务已', '完成')
+
+
+def _heartbeat_stage_name(line: str) -> str | None:
+    """从一行服务端输出中解析阶段名（`>>> <阶段名>`）；非阶段行返回 None。
+
+    只认 `>>> ` 前缀的行，排除取消/跳过/ERROR/WARN/编辑重跑/任务已/完成
+    等状态或收尾行（它们不是「正在运行」的阶段）；`|` 之后的技术明细剥掉，
+    只留阶段名（如 `>>> 响度标准化 | 语言=en` → `响度标准化`）。
+    """
+    stripped = line.lstrip()
+    prefix = f'{CLIENT_VISIBLE_LOG_PREFIX} '
+    if not stripped.startswith(prefix):
+        return None
+    content = stripped[len(prefix):].strip()
+    if not content or any(kw in content for kw in _HEARTBEAT_STAGE_EXCLUDE_KW):
+        return None
+    return content.split(' | ', 1)[0].strip()
+
+
+class _SilentHeartbeat:
+    """长阶段静默心跳：服务端连续无新输出时的展示层提示（纯客户端本地行为）。
+
+    每段静默期（相邻两次非空 stdout 之间）最多打一行心跳；收到新输出即重新
+    计时并重新开放心跳，故下一段静默会再打。与 print、网络、看门狗完全解耦
+    ——只读本地时钟，从不访问 total_lines/raw_total_lines，不影响 wait() 的
+    活跃度超时判定。
+    """
+
+    def __init__(self, task_id: str, interval: float = _SILENT_HEARTBEAT_SECONDS):
+        self.task_id = task_id
+        self.interval = interval
+        self.last_output_time = time.monotonic()
+        self.last_stage = '远程任务'
+        self._beaten = False
+
+    def feed(self, stdout: str, now: float | None = None) -> None:
+        """收到非空 stdout：刷新静默起点、重新开放心跳、抽取最近阶段名。"""
+        if now is None:
+            now = time.monotonic()
+        self.last_output_time = now
+        self._beaten = False
+        for line in stdout.splitlines():
+            name = _heartbeat_stage_name(line)
+            if name:
+                self.last_stage = name
+
+    def heartbeat_line(self, now: float | None = None) -> str | None:
+        """到阈值且本段静默未打过 → 返回心跳行（并置已打）；否则 None。"""
+        if now is None:
+            now = time.monotonic()
+        idle = now - self.last_output_time
+        if idle < self.interval or self._beaten:
+            return None
+        self._beaten = True
+        minutes = max(1, int(idle // 60))
+        return (f"[心跳] {self.last_stage}阶段运行中，已 {minutes} 分钟无新输出"
+                f"（服务端正常，任务 {self.task_id}）")
+
+
 def _wait_remote_task(client, task_id: str) -> dict:
     """等待远程任务完成；Ctrl+C 通知服务端取消后原样上抛（130 链路）。"""
     last_line = 0
+    heartbeat = _SilentHeartbeat(task_id)
 
     def on_progress(status_info):
-        """增量日志回调：照抄 audio_translate.py 的 stdout 打印口径。"""
+        """增量日志回调：照抄 audio_translate.py 的 stdout 打印口径 + 静默心跳。"""
         nonlocal last_line
         stdout = status_info.get("stdout", "")
         if stdout:
             print(stdout, end='', flush=True)
+            heartbeat.feed(stdout)
         last_line = status_info.get("total_lines", last_line)
+        # 静默心跳：服务端连续无新输出时的展示层提示。纯本地打印，不参与
+        # wait() 的活跃度看门狗（后者只认服务端 raw_total_lines 增长）。
+        hb_line = heartbeat.heartbeat_line()
+        if hb_line:
+            print("\n" + hb_line, flush=True)
 
     try:
         return client.wait(task_id, poll_interval=2.0, on_progress=on_progress)

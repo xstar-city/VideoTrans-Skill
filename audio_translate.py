@@ -60,6 +60,69 @@ def _format_duration(seconds: float) -> str:
     return f"{hours:02d}:{minutes:02d}:{secs:02d}"
 
 
+# 静默心跳阈值（秒）：服务端连续无新输出达到该时长，客户端打一行心跳
+# （照抄 video_translate.py 的展示层口径）。
+_SILENT_HEARTBEAT_SECONDS = 60.0
+# 非「正在运行的阶段」的 >>> 行关键字：状态/收尾行不当作阶段名。
+_HEARTBEAT_STAGE_EXCLUDE_KW = (
+    '取消', '跳过', 'ERROR', 'WARN', '编辑重跑', '任务已', '完成')
+
+
+def _heartbeat_stage_name(line: str) -> str | None:
+    """从一行服务端输出中解析阶段名（`>>> <阶段名>`）；非阶段行返回 None。
+
+    排除取消/跳过/ERROR/WARN/编辑重跑/任务已/完成 等状态或收尾行，
+    `|` 之后的技术明细剥掉只留阶段名（`>>> 响度标准化 | 语言=en` → `响度标准化`）。
+    """
+    stripped = line.lstrip()
+    prefix = f'{CLIENT_VISIBLE_LOG_PREFIX} '
+    if not stripped.startswith(prefix):
+        return None
+    content = stripped[len(prefix):].strip()
+    if not content or any(kw in content for kw in _HEARTBEAT_STAGE_EXCLUDE_KW):
+        return None
+    return content.split(' | ', 1)[0].strip()
+
+
+class _SilentHeartbeat:
+    """长阶段静默心跳：服务端连续无新输出时的展示层提示（纯客户端本地行为）。
+
+    每段静默期（相邻两次非空 stdout 之间）最多打一行心跳；收到新输出即重新
+    计时并重新开放心跳，下一段静默会再打。只读本地时钟，不碰 total_lines /
+    raw_total_lines，与 print、网络、看门狗完全解耦。
+    """
+
+    def __init__(self, task_id: str, interval: float = _SILENT_HEARTBEAT_SECONDS):
+        self.task_id = task_id
+        self.interval = interval
+        self.last_output_time = time.monotonic()
+        self.last_stage = '远程任务'
+        self._beaten = False
+
+    def feed(self, stdout: str, now: float | None = None) -> None:
+        """收到非空 stdout：刷新静默起点、重新开放心跳、抽取最近阶段名。"""
+        if now is None:
+            now = time.monotonic()
+        self.last_output_time = now
+        self._beaten = False
+        for line in stdout.splitlines():
+            name = _heartbeat_stage_name(line)
+            if name:
+                self.last_stage = name
+
+    def heartbeat_line(self, now: float | None = None) -> str | None:
+        """到阈值且本段静默未打过 → 返回心跳行（并置已打）；否则 None。"""
+        if now is None:
+            now = time.monotonic()
+        idle = now - self.last_output_time
+        if idle < self.interval or self._beaten:
+            return None
+        self._beaten = True
+        minutes = max(1, int(idle // 60))
+        return (f"[心跳] {self.last_stage}阶段运行中，已 {minutes} 分钟无新输出"
+                f"（服务端正常，任务 {self.task_id}）")
+
+
 # ─── task_id 持久化 ───────────────────────────────────────
 
 TASK_ID_FILENAME = ".vt_task_id"
@@ -410,6 +473,10 @@ def _build_remote_args(args) -> list[str]:
     if args.translation_models:
         remote_args.extend(['--translation-models', args.translation_models])
 
+    # 审查模型
+    if args.review_models:
+        remote_args.extend(['--review-models', args.review_models])
+
     # TTS 感知重试次数
     remote_args.extend(['--tts-aware-max-retries', str(args.tts_aware_max_retries)])
 
@@ -444,6 +511,10 @@ def _build_remote_args(args) -> list[str]:
     # 仅翻译模式：透传 --stop-after-translation 让服务端跳过 TTS / 合并 / 混音
     if getattr(args, 'stop_after_translation', False):
         remote_args.append('--stop-after-translation')
+
+    # 自由时长模式（00 原则 38，默认关）：仅显式开启时透传
+    if getattr(args, 'free_duration', False):
+        remote_args.append('--free-duration')
 
     return remote_args
 
@@ -757,6 +828,7 @@ def main():
     p.add_argument('--enable-visual-diarization', dest='enable_visual_diarization', action='store_true', default=False, help=argparse.SUPPRESS)
     
     p.add_argument('--translation-models', default='', help='用于翻译的逗号分隔模型列表。空值使用服务端默认值。')
+    p.add_argument('--review-models', default='', help='用于翻译质量审查的逗号分隔模型列表。空值使用服务端默认值。')
     p.add_argument('--extra-translation-guideline', help='包含额外翻译指南（e.g.定制化场景要求）的文本文件路径（可选参数）')
     p.add_argument('--tts-aware-max-retries', type=int, default=TTS_AWARE_MAX_DURATION_RETRIES,
                    help=f'TTS感知翻译中每句的自适应翻译重试次数（默认: {TTS_AWARE_MAX_DURATION_RETRIES}）')
@@ -777,6 +849,10 @@ def main():
                         f'（EBU R128 / ATSC A/85 广播电视响度标准，数值越接近 0 越响）。'
                         f'控制视频合成后的最终音量：服务端在最终混音后把整条音频归一化到此响度。'
                         f'默认 {FINAL_AUDIO_LUFS}（广播电视标准响度）；要更响可调到 -18，要更轻可调到 -30。')
+    p.add_argument('--free-duration', action='store_true', default=False,
+                   help='自由时长模式（纯人声场景专用）：不卡时长、译文语义优先、'
+                        '成品为纯人声（不混背景音乐/音效）、总时长随内容自然漂移。'
+                        '适合讲座/访谈/播客谈话；有背景音乐/音效需求的内容不适用。默认关闭。')
     p.add_argument('--stop-after-translation', action='store_true',
                    help='翻译完成后停止流水线，跳过 TTS / 音频合并 / 最终混音。'
                         '翻译完成后始终生成 full_translation.srt 字幕文件（无论是否启用此参数）。'
@@ -1126,10 +1202,11 @@ def main():
     last_sync_check = 0.0  # 同步频率控制：wall clock
     last_line = 0
     last_stdout_lines: list[str] = []  # 捕获 stdout 行，用于错误代码解析
+    heartbeat = _SilentHeartbeat(task_id)  # 长阶段静默心跳（展示层）
 
     # 流水线阶段计时跟踪
     _stage_state = {'name': None, 'start': None, 'timings': []}
-    _STAGE_EXCLUDE_KW = ('取消', '跳过', 'ERROR', '编辑重跑', '任务已')
+    _STAGE_EXCLUDE_KW = ('取消', '跳过', 'ERROR', 'WARN', '编辑重跑', '任务已')
 
     def _check_stage_marker(line: str):
         """检测服务端 >>> 阶段标记，记录上一阶段耗时。"""
@@ -1169,7 +1246,13 @@ def main():
             last_stdout_lines.extend(stdout.splitlines())
             for line in stdout.splitlines():
                 _check_stage_marker(line)
+            heartbeat.feed(stdout)
         last_line = status_info.get("total_lines", last_line)
+        # 静默心跳：服务端连续无新输出时的展示层提示。纯本地打印，不参与
+        # wait() 的活跃度看门狗（后者只认服务端 raw_total_lines 增长）。
+        hb_line = heartbeat.heartbeat_line()
+        if hb_line:
+            print("\n" + hb_line, flush=True)
 
         # 每 3 秒全量扫描下载：确保之前下载失败的文件被重试
         # 运行时不需要 hash 精度，跳过服务端 hash 计算以减少开销
