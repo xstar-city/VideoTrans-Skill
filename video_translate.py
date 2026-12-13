@@ -77,10 +77,6 @@ import lipsync_units as lsu
 import subtitle_union as subu
 from logo_vision_select import select_logo_corner
 from remote_client import resolve_server
-from client_env import load_client_env
-
-# 客户端 .env 网关配置注入（真实环境变量优先）；basic/batch 等入口经本模块导入自动生效
-load_client_env()
 
 
 # 品牌水印 logo 资产路径（默认水印图：透明底白标 + 描边 + 投影）
@@ -3173,6 +3169,41 @@ def _sync_before_mux(video_data: dict[Path, dict],
         print(f"  [警告] 合成前文件同步检查失败: {e}")
 
 
+def _precompute_logo_corners(video_data: dict[Path, dict],
+                             skipped_videos: list[Path],
+                             server_url: str,
+                             task_id_dir: Path | None,
+                             logo_png: Path | None,
+                             burn_logo_corner: str) -> dict:
+    """mux 前批量预取视觉选角（远程 stage，逐视频一个任务）。
+
+    必须在任何远程任务（口型分析等）开始前调用——服务端串行红线：客户端
+    绝不同时发两个远程任务，mux 在 Thread B 与口型分析并行，本函数若晚于
+    4a 会在 /run 上撞 409。打标关闭或显式指定角时直接返回空 dict（零开销）。
+    逐视频失败仅记 None（该视频回退统计选角），绝不抛异常、不阻断管线。
+    """
+    picks: dict = {}
+    if logo_png is None or burn_logo_corner != "auto":
+        return picks
+    from remote_client import RemoteScriptClient
+    from audio_translate import _compute_dest_dir, _load_task_id
+    client = RemoteScriptClient(server_url)
+    for video_path in list(video_data.keys()) + list(skipped_videos):
+        try:
+            task_id = _load_task_id(video_path, task_id_dir=task_id_dir)
+            if not task_id:
+                picks[video_path] = None
+                continue
+            picks[video_path] = select_logo_corner(
+                video_path, client=client, task_id=task_id,
+                remote_prefix=_compute_dest_dir(video_path))
+        except Exception as exc:
+            print(f"  [logo选角] {video_path.name} 视觉选角不可用，回退统计选角"
+                  f"（{type(exc).__name__}）")
+            picks[video_path] = None
+    return picks
+
+
 def _burn_translated_videos(video_data: dict[Path, dict],
                             skipped_videos: list[Path],
                             target_codes: list[str],
@@ -3181,7 +3212,8 @@ def _burn_translated_videos(video_data: dict[Path, dict],
                             burn_logo_hold: float,
                             burn_logo_fade: float,
                             burn_logo_rest: float,
-                            burn_logo_pop: bool) -> None:
+                            burn_logo_pop: bool,
+                            corner_picks: dict | None = None) -> None:
     """Step 3：逐语言逐视频把 final.mp3 合入画面产出翻译成片（本地 mux）。
 
     纯本地 CPU/ffmpeg 旁路：默认 `-c:v copy` 直拷（零 GPU），带 logo 时
@@ -3189,9 +3221,8 @@ def _burn_translated_videos(video_data: dict[Path, dict],
     阶段墙钟重叠（并行编排见 process_video_pipeline）。逐项失败仅告警并
     继续（该条翻译成片缺失，下游跳过该语言口型/字幕）。
     """
-    # 视觉选角结果按 video_path 缓存：选角只依赖原视频、与目标语言无关，
-    # 避免多语言全量首跑重复抽帧+调模型
-    video_corner_cache: dict = {}
+    # 视觉选角在 mux 前批量预取（_precompute_logo_corners，见 process_video_pipeline）：
+    # 远程调用不能发生在本函数——它运行在 Thread B，与口型分析远程任务并行（服务端串行红线）
 
     for code in target_codes:
         _log(f"处理语言: {code}")
@@ -3234,16 +3265,15 @@ def _burn_translated_videos(video_data: dict[Path, dict],
 
                 # 视频不做任何伸缩，直接 mux；logo_png 非 None 时叠加品牌水印
                 # （默认避让选角 + 60s 循环 + 弹出动画，共享实现 logo_overlay）
-                # 视觉选角：打标开启且 corner=auto 时先问视觉模型；未配置网关/失败
-                # 返回 None 维持 auto（mux 内部再走本地统计），显式指定角完全绕过视觉
+                # 视觉选角：打标开启且 corner=auto 时用 mux 前预取的服务端选角结果；
+                # 无预取结果（未预取/服务端失败）维持 auto（mux 内部再走本地统计），
+                # 显式指定角完全绕过视觉
                 mux_corner = burn_logo_corner
                 if logo_png is not None and burn_logo_corner == "auto":
-                    if video_path not in video_corner_cache:
-                        video_corner_cache[video_path] = select_logo_corner(video_path)
-                    picked = video_corner_cache[video_path]
+                    picked = (corner_picks or {}).get(video_path)
                     if picked:
                         mux_corner = picked["corner"]
-                        print(f"  [logo选角] 视觉选角生效（{picked.get('model', '未知模型')}）: {mux_corner}")
+                        print(f"  [logo选角] 视觉选角生效: {mux_corner}")
                 _log(f"  合并音轨: {video_path.name} + {final_audio.name} -> {out_video.name}...")
                 mux_audio_into_video(video_path, final_audio, out_video, logo_png=logo_png,
                                      logo_corner=mux_corner,
@@ -3275,6 +3305,7 @@ def _run_lipsync_parallel(
     lipsync_reanalyze: bool,
     replace_sub: bool,
     use_gpu: bool,
+    corner_picks: dict | None = None,
 ) -> None:
     """Step 3 成片烧录（本地 CPU 旁路）∥ Step 4 口型分析（远程 GPU 队列）并行编排。
 
@@ -3311,7 +3342,7 @@ def _run_lipsync_parallel(
             video_data, skipped_videos, target_codes, logo_png=logo_png,
             burn_logo_corner=burn_logo_corner, burn_logo_hold=burn_logo_hold,
             burn_logo_fade=burn_logo_fade, burn_logo_rest=burn_logo_rest,
-            burn_logo_pop=burn_logo_pop)
+            burn_logo_pop=burn_logo_pop, corner_picks=corner_picks)
         _log(f"Step 3 完成，耗时 "
              f"{_format_duration(time.perf_counter() - step_start)}")
 
@@ -3930,6 +3961,11 @@ def process_video_pipeline(
     # 并行版同样在重叠开始前一次性同步，两分支都读到一致本地状态。
     _sync_before_mux(video_data, skipped_videos, server_url, task_id_dir)
 
+    # 视觉选角批量预取（远程 stage；必须早于口型分析——服务端串行红线）
+    corner_picks = _precompute_logo_corners(
+        video_data, skipped_videos, server_url, task_id_dir,
+        logo_png, burn_logo_corner)
+
     # 编辑重跑 × 口型成片已在：隐式续开口型阶段（2026-12-12 用户裁决，
     # 长久机制——口型交付物必须与最新音频同步，不留滞后成片）。精准性由
     # 阶段内部既有幂等闸保证（plan 复用/容器复用/装配幂等）；口型成片
@@ -3958,6 +3994,7 @@ def process_video_pipeline(
             lipsync_reanalyze=lipsync_reanalyze,
             replace_sub=replace_sub,
             use_gpu=use_gpu,
+            corner_picks=corner_picks,
         )
     else:
         # ── 串行：Step 3 成片烧录 → （--replace-sub 单开）Step 3.5 字幕替换 ──
@@ -3967,7 +4004,7 @@ def process_video_pipeline(
             video_data, skipped_videos, target_codes, logo_png=logo_png,
             burn_logo_corner=burn_logo_corner, burn_logo_hold=burn_logo_hold,
             burn_logo_fade=burn_logo_fade, burn_logo_rest=burn_logo_rest,
-            burn_logo_pop=burn_logo_pop)
+            burn_logo_pop=burn_logo_pop, corner_picks=corner_picks)
         _log(f"Step 3 完成，耗时 "
              f"{_format_duration(time.perf_counter() - step_start)}")
 

@@ -5,8 +5,8 @@
 成片默认打同款水印（Common.video_utils.ffmpeg_ops 的 mux_audio_into_video
 logo_png 分支），本工具不改动那条管线，只用于给成品视频补打/重打水印。
 
---corner auto（默认）先视觉模型看抽帧选最空角（logo_vision_select，未配置
-网关或视觉失败自动回退统计），统计口径：无占用选 tr（品牌默认位，2026-12-08 拍板）、占用角
+--corner auto（默认）先由服务端做视觉选角（logo_vision_select，需 --server
+指定服务地址；未指定或视觉失败自动回退统计），统计口径：无占用选 tr（品牌默认位，2026-12-08 拍板）、占用角
 对角优先、四角全占回退最空角。检测、位置与滤镜链逻辑抽在 Common.video_utils.logo_overlay 共享
 模块（2026-11-14 品牌水印统一升级：mux 管线与本工具同一实现），本文件只保留
 CLI 编排。默认循环节奏：每周期起点弹出 0.4s → 常亮 60s → 淡出 1s →
@@ -42,7 +42,7 @@ from Common.video_utils.probe import (
     get_video_duration,
 )
 from logo_vision_select import select_logo_corner
-from client_env import load_client_env
+from remote_client import RemoteScriptClient
 
 # 品牌默认水印资产（与 video_translate.py 的 BRAND_LOGO_PATH 同源，Tools/ 下多一级目录）
 BRAND_LOGO_PATH = Path(__file__).resolve().parent.parent / "assets" / "brand" / "videotrans_logo_white_shadow.png"
@@ -86,9 +86,14 @@ def process_video(video: Path, args: argparse.Namespace, logo_path: Path, use_gp
 
     if args.corner == "auto":
         print(f"  分辨率 {video_w}x{video_h}，时长 {duration:.3f}s，自动选角：")
-        # 先视觉后统计：视觉选角成功由模块自身打印来源/corner/reason；
-        # 未配置网关或视觉失败返回 None，走原四角统计检测
-        picked = select_logo_corner(video)
+        # 先视觉后统计：视觉选角在服务端执行（需 --server）；未指定服务地址或
+        # 视觉失败（含网关故障/超时）返回 None，走原四角统计检测
+        picked = None
+        if args.server:
+            try:
+                picked = select_logo_corner(video, client=RemoteScriptClient(args.server))
+            except Exception as exc:
+                print(f"  [logo选角] 服务不可用，回退统计选角（{type(exc).__name__}）")
         corner = picked["corner"] if picked else detect_corner(video)
     else:
         corner = args.corner
@@ -151,9 +156,12 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("videos", nargs="+", metavar="视频",
                         help="待打标视频文件（支持多个，逐个处理，单个失败警告后继续）")
     parser.add_argument("--corner", choices=["auto", "tr", "br", "bl", "tl"], default="auto",
-                        help="水印角：auto=视觉模型看抽帧选最空角（默认，未配置网关或失败"
-                             "回退统计；统计口径无占用选 tr 品牌默认位）；"
+                        help="水印角：auto=服务端视觉选角选最空角（默认，需 --server，"
+                             "失败回退统计；统计口径无占用选 tr 品牌默认位）；"
                              "tr/bl/br/tl=手动指定（tr=右上，bl=左下，br=右下，tl=左上）")
+    parser.add_argument("--server", default=None,
+                        help="视觉选角服务地址（如 http://主机:8000）。不传时自动选角"
+                             "直接走四角统计检测，不发起任何网络调用")
     parser.add_argument("--hold", type=float, default=60.0,
                         help="每个循环周期内 logo 常亮时长（秒），默认 60；取超大值（如 9999）即整片常亮")
     parser.add_argument("--fade", type=float, default=1.0,
@@ -180,9 +188,6 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def main() -> None:
-    # 客户端 .env 网关配置注入（真实环境变量优先）；本工具独立入口，不经 video_translate
-    load_client_env()
-
     parser = _build_parser()
     args = parser.parse_args()
 

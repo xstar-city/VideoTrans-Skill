@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """logo_vision_select 离线测试（自包含可直跑，全离线不跑 ffmpeg、不发网络请求）。
 
-覆盖：正常选角落盘字段 / 模型1空内容降级模型2 / ```json fence 容错 /
-corner 非法降级 / 全败 None / 未配置网关 None / 统计硬守卫改判 /
-pick_corner_from_scores 纯函数四分支。
+服务端化后的编排测试：fake RemoteScriptClient 记录 upload/run/wait/download/
+delete 调用，frames_provider 注入伪造帧。覆盖上传/执行/下载/清理全链参数、
+task_id 复用与自动建任务、remote_prefix、fallback 两路、wait/download 失败、
+非法 corner、stat_scores 注入、片头帧常量、client 为 None 防御、
+模块不再含网关符号。
 
 跑法：
     cd 对外客户端 && PYTHONIOENCODING=utf-8 \
@@ -11,303 +13,231 @@ pick_corner_from_scores 纯函数四分支。
 """
 from __future__ import annotations
 
-import base64
 import json
-import os
 import sys
 import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from logo_vision_select import (
-    DEFAULT_VISION_MODELS,
-    _extract_corner_json,
-    pick_corner_from_scores,
-    select_logo_corner,
-)
-
-# 伪造的小 jpg 字节（内容不影响离线流程——请求体只做 base64 拼装）
-FAKE_JPG_B64 = base64.b64encode(b"\xff\xd8\xff\xe0fake-jpeg-bytes").decode("ascii")
-
-# 未配置网关场景必须隔离环境变量
-_GATEWAY_ENV_KEYS = ("NEWAPI_BASE_URL", "NEWAPI_API_KEY")
+import logo_vision_select
+from logo_vision_select import VISION_SAMPLE_FRACTIONS, select_logo_corner
 
 
-def _isolate_gateway_env() -> dict:
-    """暂存并清除网关环境变量，返回备份供恢复。"""
-    saved = {}
-    for key in _GATEWAY_ENV_KEYS:
-        saved[key] = os.environ.pop(key, None)
-    return saved
+class _FakeClient:
+    """远程客户端 fake：记录 upload/run/wait/download/delete 调用，可编程失败。
 
-
-def _restore_gateway_env(saved: dict) -> None:
-    for key, value in saved.items():
-        if value is not None:
-            os.environ[key] = value
-        else:
-            os.environ.pop(key, None)
-
-
-def _ok_response(corner: str, reason: str = "画面留白多") -> dict:
-    """构造合法 chat/completions 响应。"""
-    content = json.dumps({"corner": corner, "reason": reason}, ensure_ascii=False)
-    return {"choices": [{"message": {"content": content}}]}
-
-
-def _record_poster(responses):
-    """构造记录调用参数的 post_json mock：按调用次序返回 responses 列表内容。
-
-    返回 (poster, calls)；calls 记录每次 (url, payload, headers, timeout_s)。
+    calls 为统一时间线（按调用发生顺序追加 (方法名, 关键参数) 元组），供时序断言。
     """
-    calls = []
 
-    def poster(url, payload, headers, timeout_s):
-        calls.append({"url": url, "payload": payload, "headers": headers,
-                      "timeout_s": timeout_s})
-        return responses[len(calls) - 1]
+    def __init__(self, payload=None, *, fail_wait=False, fail_download=False,
+                 wait_raises=None, download_raises=None):
+        self.uploads = []      # (path, task_id, dest_path)
+        self.runs = []         # (script, args, task_id)
+        self.waits = []        # (task_id, timeout)
+        self.downloads = []    # (task_id, remote_path, local_path)
+        self.deletes = []      # dict(files=..., dirs=...)
+        self.calls = []        # 统一时间线：(方法名, 关键参数)
+        self._payload = payload
+        self._fail_wait = fail_wait
+        self._fail_download = fail_download
+        self._wait_raises = wait_raises
+        self._download_raises = download_raises
+        self._next_task = "task-1"
 
-    return poster, calls
+    def upload(self, file_path, task_id=None, dest_path=None):
+        self.uploads.append((Path(file_path), task_id, dest_path))
+        self.calls.append(("upload", dest_path))
+        if task_id is None:
+            tid, self._next_task = self._next_task, self._next_task + "+"
+        else:
+            tid = task_id
+        return {"task_id": tid}
+
+    def run(self, script, args, task_id=None):
+        self.runs.append((script, list(args), task_id))
+        self.calls.append(("run", script))
+        return {"task_id": task_id}
+
+    def wait(self, task_id, timeout=None):
+        self.waits.append((task_id, timeout))
+        self.calls.append(("wait", task_id))
+        if self._wait_raises is not None:
+            raise self._wait_raises
+        if self._fail_wait:
+            raise TimeoutError("idle timeout")
+        return {"status": "done"}
+
+    def download(self, task_id, remote_path, local_path=None):
+        self.downloads.append((task_id, remote_path, local_path))
+        self.calls.append(("download", remote_path))
+        if self._download_raises is not None:
+            raise self._download_raises
+        if self._fail_download:
+            raise RuntimeError("404")
+        Path(local_path).write_text(json.dumps(self._payload), encoding="utf-8")
+
+    def delete_files(self, task_id, files=None, dirs=None):
+        self.deletes.append({"files": files, "dirs": dirs})
+        self.calls.append(("delete", files))
+        return {}
+
+
+def _ok_payload(corner="br", reason="右下留白", detected=None, model=None):
+    return {"status": "ok", "corner": corner, "reason": reason,
+            "model": model or "srv", "vision_corner": corner,
+            "detected": detected if detected is not None else
+            {"tr": None, "br": None, "bl": None, "tl": None},
+            "stat_scores": {"tr": 0.001, "br": 0.001, "bl": 0.001, "tl": 0.001},
+            "fallback_reason": None}
+
+
+def _fake_frames(_video_path):
+    return [Path("f1.jpg"), Path("f2.jpg"), Path("f3.jpg"), Path("f4.jpg")]
+
+
+def _stat_arg(run_args) -> str:
+    """从 run 的 args 里取出 --stat-scores 的值。"""
+    idx = run_args.index("--stat-scores")
+    return run_args[idx + 1]
+
+
+def _out_arg(run_args) -> str:
+    """从 run 的 args 里取出 --out 的值。"""
+    idx = run_args.index("--out")
+    return run_args[idx + 1]
 
 
 class TestSelectLogoCorner(unittest.TestCase):
-    """select_logo_corner 主流程（frames_provider / stat_scores 注入，全离线）。"""
+    """select_logo_corner 服务端化编排（fake client + frames_provider，全离线）。"""
 
-    def setUp(self):
-        self._saved_env = _isolate_gateway_env()
-
-    def tearDown(self):
-        _restore_gateway_env(self._saved_env)
-
-    def _fake_frames(self, video_path):
-        return [FAKE_JPG_B64] * 4
-
-    def test_normal_selection_fields(self):
-        """正常选角：返回 dict 落盘全部字段，URL/头/模型/图像条数正确。"""
-        poster, calls = _record_poster([_ok_response("br", "右下留白最多")])
+    def test_normal_selection(self):
+        """正常：六字段齐全；上传 4 帧、执行 stage、等待、下载、清理。"""
+        client = _FakeClient(payload=_ok_payload())
         result = select_logo_corner(
-            "fake.mp4", base_url="http://gw.test/v1", api_key="sk-test",
-            post_json=poster, frames_provider=self._fake_frames,
-            stat_scores={"tr": 0.0068, "bl": 0.0047, "br": 0.0002, "tl": 0.0085})
-        self.assertIsNotNone(result)
+            "fake.mp4", client=client, task_id="t0",
+            frames_provider=_fake_frames, stat_scores={"tr": 0.001})
+        self.assertIsInstance(result, dict)
+        for key in ("corner", "reason", "model", "vision_corner", "detected", "stat_scores"):
+            self.assertIn(key, result)
         self.assertEqual(result["corner"], "br")
-        self.assertEqual(result["vision_corner"], "br")
-        self.assertEqual(result["reason"], "右下留白最多")
-        self.assertEqual(result["model"], "qwen3.8-omni-flash")
-        self.assertEqual(result["stat_scores"]["tl"], 0.0085)
-        self.assertEqual(len(calls), 1)
-        self.assertEqual(calls[0]["url"], "http://gw.test/v1/chat/completions")
-        self.assertEqual(calls[0]["headers"]["Authorization"], "Bearer sk-test")
-        self.assertEqual(calls[0]["headers"]["Content-Type"], "application/json")
-        self.assertEqual(calls[0]["payload"]["model"], "qwen3.8-omni-flash")
-        content = calls[0]["payload"]["messages"][0]["content"]
-        self.assertEqual(len(content), 5)          # 4 张 image_url + 1 条 text
-        image_items = [item for item in content if item["type"] == "image_url"]
-        self.assertEqual(len(image_items), 4)
-        for item in image_items:
-            self.assertTrue(item["image_url"]["url"].startswith("data:image/jpeg;base64,"))
-        text = content[-1]["text"]
-        self.assertIn("像素统计参考", text)
-        self.assertIn("只输出 JSON", text)
 
-    def test_empty_content_falls_to_second_model(self):
-        """模型1 返回空 content → 降级模型2 成功。"""
-        poster, calls = _record_poster([
-            {"choices": [{"message": {"content": ""}}]},
-            _ok_response("tr", "左上无字幕"),
-        ])
-        result = select_logo_corner(
-            "fake.mp4", base_url="http://gw.test", api_key="k",
-            post_json=poster, frames_provider=self._fake_frames, stat_scores={})
-        self.assertIsNotNone(result)
-        self.assertEqual(result["model"], "glm-5.3-flash")
-        self.assertEqual(result["corner"], "tr")
-        self.assertEqual(len(calls), 2)
-        self.assertEqual(calls[1]["payload"]["model"], DEFAULT_VISION_MODELS[1])
+        self.assertEqual(len(client.uploads), 4)
+        self.assertEqual([u[2] for u in client.uploads],
+                         [f"logo_frames/frame_{i:02d}.jpg" for i in range(1, 5)])
+        self.assertEqual(len(client.runs), 1)
+        script, args, task_id = client.runs[0]
+        self.assertEqual(script, "logo_corner_stage.py")
+        self.assertIn("--frames-dir", args)
+        self.assertIn("logo_frames", args)
+        self.assertIn("--stat-scores", args)
+        self.assertEqual(json.loads(_stat_arg(args)), {"tr": 0.001})
+        self.assertTrue(_out_arg(args).endswith("segments/logo-corner.json"))
+        self.assertEqual(task_id, "t0")
+        self.assertEqual(len(client.waits), 1)
+        self.assertEqual(client.downloads[0][1], "segments/logo-corner.json")
+        # 统一时间线：4 次上传 → 执行 → 等待 → 下载；delete 位于 download 之后
+        self.assertEqual([c[0] for c in client.calls],
+                         ["upload"] * 4 + ["run", "wait", "download", "delete"])
+        self.assertGreater(
+            [c[0] for c in client.calls].index("delete"),
+            [c[0] for c in client.calls].index("download"))
+        # 清理了帧目录与结果文件
+        self.assertEqual(len(client.deletes), 1)
+        self.assertIn("logo-corner.json", client.deletes[0]["files"][0])
+        self.assertIn("logo_frames", client.deletes[0]["dirs"])
 
-    def test_json_fence_tolerated(self):
-        """```json fence 与前后杂文字都能解析出选角。"""
-        content = "好的，我的选择如下：\n```json\n{\"corner\": \"bl\", \"reason\": \"左下最空\"}\n```\n以上。"
-        poster, _ = _record_poster([{"choices": [{"message": {"content": content}}]}])
-        result = select_logo_corner(
-            "fake.mp4", base_url="http://gw.test", api_key="k",
-            post_json=poster, frames_provider=self._fake_frames, stat_scores={})
-        self.assertIsNotNone(result)
-        self.assertEqual(result["corner"], "bl")
-        self.assertEqual(result["reason"], "左下最空")
+    def test_task_id_reused(self):
+        """task_id 复用：传 t0 时全部 upload 带 t0；不传时首帧自动建任务后续复用。"""
+        client = _FakeClient(payload=_ok_payload())
+        select_logo_corner("fake.mp4", client=client, task_id="t0",
+                           frames_provider=_fake_frames, stat_scores={})
+        self.assertTrue(all(u[1] == "t0" for u in client.uploads))
 
-    def test_invalid_corner_falls_to_second_model(self):
-        """模型1 corner 非法 → 降级模型2。"""
-        bad = json.dumps({"corner": "left", "reason": "非法角"}, ensure_ascii=False)
-        poster, calls = _record_poster([
-            {"choices": [{"message": {"content": bad}}]},
-            _ok_response("tl", "右上被横幅占"),
-        ])
-        result = select_logo_corner(
-            "fake.mp4", base_url="http://gw.test", api_key="k",
-            post_json=poster, frames_provider=self._fake_frames, stat_scores={})
-        self.assertIsNotNone(result)
-        self.assertEqual(result["model"], "glm-5.3-flash")
-        self.assertEqual(result["corner"], "tl")
-        self.assertEqual(len(calls), 2)
+        client2 = _FakeClient(payload=_ok_payload())
+        select_logo_corner("fake.mp4", client=client2, task_id=None,
+                           frames_provider=_fake_frames, stat_scores={})
+        self.assertIsNone(client2.uploads[0][1])                 # 首帧无 task_id
+        self.assertTrue(all(u[1] is not None for u in client2.uploads[1:]))  # 后续复用
 
-    def test_all_models_fail_returns_none(self):
-        """两模型全败（请求抛异常 + 解析失败）→ 返回 None 不抛异常。"""
-        def boom(url, payload, headers, timeout_s):
-            raise OSError("连接失败")
+    def test_remote_prefix(self):
+        """remote_prefix：run --out 与 download 路径都带前缀。"""
+        client = _FakeClient(payload=_ok_payload())
+        select_logo_corner("fake.mp4", client=client, task_id="t0",
+                           remote_prefix="《片》_a1",
+                           frames_provider=_fake_frames, stat_scores={})
+        self.assertEqual(_out_arg(client.runs[0][1]),
+                         "《片》_a1/segments/logo-corner.json")
+        self.assertEqual(client.downloads[0][1],
+                         "《片》_a1/segments/logo-corner.json")
 
-        bad = "我觉得选右下角比较好"          # 无 JSON → 解析失败
-        result = select_logo_corner(
-            "fake.mp4", base_url="http://gw.test", api_key="k",
-            post_json=boom, frames_provider=self._fake_frames, stat_scores={})
-        self.assertIsNone(result)
-        result2 = select_logo_corner(
-            "fake.mp4", base_url="http://gw.test", api_key="k",
-            post_json=_record_poster([{"choices": [{"message": {"content": bad}}]}])[0],
-            frames_provider=self._fake_frames, stat_scores={})
-        self.assertIsNone(result2)
-
-    def test_no_gateway_returns_none(self):
-        """未配置网关（无参数、无环境变量）→ None + 回退统计日志。"""
-        result = select_logo_corner("fake.mp4", frames_provider=self._fake_frames)
+    def test_fallback_payload_returns_none(self):
+        """服务端 status=fallback → 返回 None。"""
+        client = _FakeClient(payload={"status": "fallback", "corner": None})
+        result = select_logo_corner("fake.mp4", client=client, task_id="t0",
+                                    frames_provider=_fake_frames, stat_scores={})
         self.assertIsNone(result)
 
-    def test_env_gateway_used_when_no_explicit(self):
-        """显式参数缺省时读环境变量；显式参数优先于环境变量。"""
-        os.environ["NEWAPI_BASE_URL"] = "http://env-gw.test/v1/"
-        os.environ["NEWAPI_API_KEY"] = "env-key"
-        poster, calls = _record_poster([_ok_response("br")])
-        result = select_logo_corner(
-            "fake.mp4", post_json=poster, frames_provider=self._fake_frames,
-            stat_scores={})
-        self.assertIsNotNone(result)
-        self.assertEqual(calls[0]["url"], "http://env-gw.test/v1/chat/completions")  # rstrip('/')
-        self.assertEqual(calls[0]["headers"]["Authorization"], "Bearer env-key")
-        poster2, calls2 = _record_poster([_ok_response("br")])
-        result2 = select_logo_corner(
-            "fake.mp4", base_url="http://explicit.test", api_key="explicit-key",
-            post_json=poster2, frames_provider=self._fake_frames, stat_scores={})
-        self.assertIsNotNone(result2)
-        self.assertEqual(calls2[0]["headers"]["Authorization"], "Bearer explicit-key")
+    def test_wait_and_download_failures_return_none(self):
+        """wait 超时 / download 失败 → 返回 None 不抛异常。"""
+        client = _FakeClient(payload=_ok_payload(),
+                             wait_raises=TimeoutError("read timeout"))
+        self.assertIsNone(select_logo_corner(
+            "fake.mp4", client=client, task_id="t0",
+            frames_provider=_fake_frames, stat_scores={}))
 
-    def test_stat_guard_overrides_vision(self):
-        """守卫改判：视觉选 tl 撞常驻台标（0.05>0.012）→ 统计改判对角 br。"""
-        poster, _ = _record_poster([_ok_response("tl", "没注意到台标")])
-        result = select_logo_corner(
-            "fake.mp4", base_url="http://gw.test", api_key="k",
-            post_json=poster, frames_provider=self._fake_frames,
-            stat_scores={"tr": 0.0068, "bl": 0.0047, "br": 0.0002, "tl": 0.05})
-        self.assertIsNotNone(result)
-        self.assertEqual(result["vision_corner"], "tl")   # 视觉原始选择保留
-        self.assertEqual(result["corner"], "br")          # 统计改判（tl 对角空闲）
-        self.assertEqual(result["model"], "qwen3.8-omni-flash")
-        self.assertIn("撞常驻台标", result["reason"])
+        client2 = _FakeClient(payload=_ok_payload(),
+                              download_raises=RuntimeError("404"))
+        self.assertIsNone(select_logo_corner(
+            "fake.mp4", client=client2, task_id="t0",
+            frames_provider=_fake_frames, stat_scores={}))
 
-    def test_stat_guard_not_triggered_below_threshold(self):
-        """视觉角 score 未超阈值 → 不触发守卫，视觉选择直接生效。"""
-        poster, _ = _record_poster([_ok_response("tl", "右上被横幅占")])
-        result = select_logo_corner(
-            "fake.mp4", base_url="http://gw.test", api_key="k",
-            post_json=poster, frames_provider=self._fake_frames,
-            stat_scores={"tr": 0.0068, "bl": 0.0047, "br": 0.0002, "tl": 0.0085})
-        self.assertIsNotNone(result)
-        self.assertEqual(result["corner"], "tl")
-        self.assertEqual(result["vision_corner"], "tl")
+    def test_invalid_corner_in_payload_returns_none(self):
+        """payload status=ok 但 corner 非法 → None。"""
+        client = _FakeClient(payload={"status": "ok", "corner": "center"})
+        self.assertIsNone(select_logo_corner(
+            "fake.mp4", client=client, task_id="t0",
+            frames_provider=_fake_frames, stat_scores={}))
 
-    def test_stat_guard_keeps_vision_least_corner_when_all_occupied(self):
-        """四角全占且视觉已选最空角 → 守卫不否决，保留视觉选择与模型理由。"""
-        poster, _ = _record_poster([_ok_response("tr", "四角均有内容，右上细节最少")])
-        result = select_logo_corner(
-            "fake.mp4", base_url="http://gw.test", api_key="k",
-            post_json=poster, frames_provider=self._fake_frames,
-            stat_scores={"tr": 0.0474, "tl": 0.0763, "bl": 0.2445, "br": 0.3367})
-        self.assertIsNotNone(result)
-        self.assertEqual(result["corner"], "tr")
-        self.assertEqual(result["vision_corner"], "tr")
-        self.assertEqual(result["reason"], "四角均有内容，右上细节最少")
+    def test_stat_scores_injection(self):
+        """stat_scores 注入：传值原样进 --stat-scores；None 时走本地 compute（注入缝）。"""
+        client = _FakeClient(payload=_ok_payload())
+        select_logo_corner("fake.mp4", client=client, task_id="t0",
+                           frames_provider=_fake_frames, stat_scores={"tr": 0.5})
+        self.assertEqual(json.loads(_stat_arg(client.runs[0][1])), {"tr": 0.5})
 
-    def test_stat_guard_overrides_to_least_corner_when_all_occupied(self):
-        """四角全占但视觉选了非最空角 → 守卫改判占用最低角（最空角）。"""
-        poster, _ = _record_poster([_ok_response("br", "右下")])
-        result = select_logo_corner(
-            "fake.mp4", base_url="http://gw.test", api_key="k",
-            post_json=poster, frames_provider=self._fake_frames,
-            stat_scores={"tr": 0.0474, "tl": 0.0763, "bl": 0.2445, "br": 0.3367})
-        self.assertIsNotNone(result)
-        self.assertEqual(result["corner"], "tr")
-        self.assertEqual(result["vision_corner"], "br")
-        self.assertIn("撞常驻台标", result["reason"])
+        # stat_scores=None：monkeypatch compute_corner_scores 返回 {} 免跑 ffmpeg
+        orig = logo_vision_select.compute_corner_scores
+        logo_vision_select.compute_corner_scores = lambda _p: {}
+        try:
+            client2 = _FakeClient(payload=_ok_payload())
+            select_logo_corner("fake.mp4", client=client2, task_id="t0",
+                               frames_provider=_fake_frames, stat_scores=None)
+        finally:
+            logo_vision_select.compute_corner_scores = orig
+        self.assertEqual(_stat_arg(client2.runs[0][1]), "{}")
 
-    def test_custom_models_order(self):
-        """显式 models 列表按顺序使用（默认列表不受污染）。"""
-        poster, calls = _record_poster([_ok_response("br")])
-        result = select_logo_corner(
-            "fake.mp4", base_url="http://gw.test", api_key="k",
-            models=["custom-model"], post_json=poster,
-            frames_provider=self._fake_frames, stat_scores={})
-        self.assertIsNotNone(result)
-        self.assertEqual(result["model"], "custom-model")
-        self.assertEqual(DEFAULT_VISION_MODELS, ["qwen3.8-omni-flash", "glm-5.3-flash"])
+    def test_client_none_returns_none(self):
+        """防御：client 传 None → 返回 None 不抛异常。"""
+        self.assertIsNone(select_logo_corner(
+            "fake.mp4", client=None, frames_provider=_fake_frames, stat_scores={}))
 
 
-class TestExtractCornerJson(unittest.TestCase):
-    """_extract_corner_json 纯函数。"""
+class TestConstantsAndSymbols(unittest.TestCase):
+    """常量与符号面：片头帧保留、模块不再含网关符号。"""
 
-    def test_plain_json(self):
-        parsed = _extract_corner_json('{"corner": "br", "reason": "右下留白"}')
-        self.assertEqual(parsed, {"corner": "br", "reason": "右下留白"})
+    def test_head_frame_fraction(self):
+        """视觉抽帧时点首值 0.01（片头帧保留，片头台标/审核编号不漏判）。"""
+        self.assertEqual(VISION_SAMPLE_FRACTIONS[0], 0.01)
 
-    def test_fenced_and_surrounding_text(self):
-        text = '前置说明\n```json\n{"corner": "tl", "reason": "左上干净"}\n```\n后缀'
-        parsed = _extract_corner_json(text)
-        self.assertEqual(parsed["corner"], "tl")
-
-    def test_empty_and_none_content(self):
-        self.assertIsNone(_extract_corner_json(""))
-        self.assertIsNone(_extract_corner_json(None))
-        self.assertIsNone(_extract_corner_json("没有任何大括号的文字"))
-
-    def test_invalid_corner_and_bad_json(self):
-        self.assertIsNone(_extract_corner_json('{"corner": "center"}'))
-        self.assertIsNone(_extract_corner_json('{"corner": "br", "reason":'))  # 截断 JSON
-
-
-class TestPickCornerFromScores(unittest.TestCase):
-    """pick_corner_from_scores 纯函数四分支（阈值 0.012）。"""
-
-    def test_no_occupied_returns_tr(self):
-        """无占用（全低于阈值）→ tr 品牌默认位（2026-12-08 拍板）。"""
-        self.assertEqual(
-            pick_corner_from_scores({"tr": 0.0068, "bl": 0.0047, "br": 0.0002, "tl": 0.0085}),
-            "tr")
-        self.assertEqual(
-            pick_corner_from_scores({"tr": 0.0, "bl": 0.0, "br": 0.0, "tl": 0.0}),
-            "tr")
-
-    def test_tl_occupied_returns_diagonal_br(self):
-        """tl 占用 → 对角 br。"""
-        self.assertEqual(
-            pick_corner_from_scores({"tr": 0.0068, "bl": 0.0047, "br": 0.0002, "tl": 0.0386}),
-            "br")
-
-    def test_tr_occupied_returns_diagonal_bl(self):
-        """tr 占用（score 最高）→ 对角 bl。"""
-        self.assertEqual(
-            pick_corner_from_scores({"tr": 0.03, "bl": 0.0047, "br": 0.0002, "tl": 0.0085}),
-            "bl")
-
-    def test_diagonal_both_occupied_falls_to_priority(self):
-        """tl 与 br 对角全占 → 优先级 [tr, br, bl, tl] 首个空角 tr（2026-12-08 拍板）。"""
-        self.assertEqual(
-            pick_corner_from_scores({"tr": 0.0068, "bl": 0.0047, "br": 0.03, "tl": 0.02}),
-            "tr")
-
-    def test_all_occupied_returns_least_occupied(self):
-        """四角全占 → 回退占用最低角（最空角），不落默认位。"""
-        self.assertEqual(
-            pick_corner_from_scores({"tr": 0.0474, "tl": 0.0763, "bl": 0.2445, "br": 0.3367}),
-            "tr")
+    def test_no_gateway_symbols(self):
+        """模块不再含 DEFAULT_VISION_MODELS 属性，源码全文不含 NEWAPI 任意形式。"""
+        self.assertFalse(hasattr(logo_vision_select, "DEFAULT_VISION_MODELS"))
+        self.assertFalse(hasattr(logo_vision_select, "_post_json_urllib"))
+        src = Path(logo_vision_select.__file__).read_text(encoding="utf-8")
+        self.assertNotIn("NEWAPI", src)
+        self.assertNotIn("urllib", src)
+        self.assertNotIn("api_key", src)
 
 
 if __name__ == "__main__":

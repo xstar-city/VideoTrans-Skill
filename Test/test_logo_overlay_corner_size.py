@@ -2,9 +2,9 @@
 """logo_overlay 选角默认位与尺寸上限离线测试（自包含可直跑，全离线不发请求）。
 
 覆盖：CORNER_PRIORITY 常量与 MAX_WIDTH_RATIO / pick_corner_from_scores
-无占用默认 tr / 对角全占回退优先级首位 tr / 视觉提示词默认 tr /
-read_png_dimensions 头解析 / resolve_logo_height 宽度 25% 封顶
-（横屏不封顶、竖屏封顶、封顶绝对上限压过 min_size、非 PNG 降级）。
+无占用默认 tr / 对角全占回退优先级首位 tr / read_png_dimensions 头解析 /
+resolve_logo_height 宽度 25% 封顶（横屏不封顶、竖屏封顶、封顶绝对上限压过
+min_size、非 PNG 降级）。
 
 跑法：
     cd 对外客户端 && PYTHONIOENCODING=utf-8 \
@@ -12,8 +12,6 @@ read_png_dimensions 头解析 / resolve_logo_height 宽度 25% 封顶
 """
 from __future__ import annotations
 
-import json
-import os
 import struct
 import sys
 import tempfile
@@ -31,7 +29,6 @@ from Common.video_utils.logo_overlay import (
     read_png_dimensions,
     resolve_logo_height,
 )
-from logo_vision_select import select_logo_corner
 
 # 真实品牌资产（仓库内静态样本）：6156×1204
 BRAND_PNG = Path(__file__).resolve().parent.parent / "assets" / "brand" / "videotrans_logo_white_shadow.png"
@@ -70,40 +67,6 @@ class TestCornerDefaults(unittest.TestCase):
         self.assertEqual(
             pick_corner_from_scores({"tr": 0.0068, "bl": 0.0047, "br": 0.0002, "tl": 0.0386}),
             "br")
-
-
-class TestPromptDefaultCorner(unittest.TestCase):
-    """视觉选角提示词的无占用默认 tr（网关配置走显式参数注入，全离线）。"""
-
-    _GATEWAY_ENV_KEYS = ("NEWAPI_BASE_URL", "NEWAPI_API_KEY")
-
-    def setUp(self):
-        self._saved = {k: os.environ.pop(k, None) for k in self._GATEWAY_ENV_KEYS}
-
-    def tearDown(self):
-        for k, v in self._saved.items():
-            if v is not None:
-                os.environ[k] = v
-            else:
-                os.environ.pop(k, None)
-
-    def test_prompt_default_tr(self):
-        calls = []
-
-        def poster(url, payload, headers, timeout_s):
-            calls.append(payload)
-            content = json.dumps({"corner": "tr", "reason": "右上留白"}, ensure_ascii=False)
-            return {"choices": [{"message": {"content": content}}]}
-
-        result = select_logo_corner(
-            "fake.mp4", base_url="http://gw.test/v1", api_key="sk-test",
-            post_json=poster,
-            frames_provider=lambda p: ["ZmFrZQ=="] * 4,
-            stat_scores={})
-        self.assertIsNotNone(result)
-        text = calls[0]["messages"][0]["content"][-1]["text"]
-        self.assertIn("若四角均无占用默认 tr", text)
-        self.assertNotIn("默认 br", text)
 
 
 class TestResolveLogoHeight(unittest.TestCase):
