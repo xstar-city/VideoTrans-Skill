@@ -211,6 +211,27 @@ def _raise_subtitle_contract_error(detail: str):
         f"显式 --replace-sub 的字幕链前置失败，已中断（不降级）：{detail}")
 
 
+def _delete_task_id_marker(input_paths: list[Path], task_id_dir: Path | None) -> None:
+    """删除失效（毒）task_id 标记文件，让后续上传自动新建任务。
+
+    批量模式（task_id_dir 不为 None）只删 task_id_dir/.vt_task_id 一个；
+    否则删各输入目录 .vt_task_id（去重，避免同目录重复删）。
+    """
+    from audio_translate import _get_task_id_marker
+    targets = [input_paths[0]] if task_id_dir is not None else input_paths
+    seen: set[Path] = set()
+    for path in targets:
+        marker = _get_task_id_marker(path, task_id_dir)
+        if marker in seen:
+            continue
+        seen.add(marker)
+        try:
+            if marker.exists():
+                marker.unlink()
+        except OSError as e:
+            print(f"[警告] 无法删除失效任务标记 {marker}: {e}")
+
+
 def build_lipsync_output_path(out_video: Path) -> Path:
     """构建口型成片路径：在翻译成片 stem 后追加 `_lipsync`，恒为 `.mp4`。
 
@@ -2214,6 +2235,31 @@ def _subtitle_prepare_stage(video_data: dict[Path, dict],
         # 初始化失败 = 字幕链前置失约：显式 --replace-sub 硬中断，不降级
         _raise_subtitle_contract_error(
             f"字幕预分析客户端初始化失败: {e}")
+
+    # ── 复用 task_id 的断点续跑接线（字幕预分析阶段）──
+    # 症状：分配到的节点本地无该任务目录（US3 归档清场 / 换了节点），
+    # 直接用该 task_id 上传 → 服务端 _validate_reuse_task_id 404。
+    # 修法（对齐 audio_translate.py 既有用法）：
+    #   1) task_exists 真 → 正常复用；
+    #   2) task_exists 假 → restore_task 从 US3 归档拉回（工作区回来，服务端
+    #      阶段缓存命中，直进后期链）；恢复后仍不存在 → 记毒 id；
+    #   3) restore 也失败（双 404）→ 删毒 id 铸新任务（删除本地标记，
+    #      后续自动建新任务）。
+    if run_task_id and not client.task_exists(run_task_id):
+        print(f"本地节点未找到任务 task_id={run_task_id}，正在从 US3 归档恢复...")
+        restore_result = client.restore_task(run_task_id)
+        if restore_result is not None and client.task_exists(run_task_id):
+            if restore_result.get("status") == "restored":
+                print(f"  US3 归档恢复完成：下载 {restore_result.get('downloaded', 0)} 个文件，"
+                      f"跳过 {restore_result.get('skipped', 0)} 个已存在文件")
+            print(f"发现已保存的 task_id={run_task_id}，复用该任务继续跑...")
+        else:
+            # 双 404：本地无、US3 无归档 → 该 id 已不可用，删除毒 id 重建
+            print(f"[警告] task_id={run_task_id} 在节点与 US3 归档均不存在，"
+                  f"删除失效任务标记并新建任务")
+            _delete_task_id_marker(all_input_paths or [entries[0][0]],
+                                    task_id_dir=task_id_dir)
+            run_task_id = None
     for video_path, data, is_skipped in entries:
         if is_skipped:
             # 成片已存在故翻译跳过，但字幕计划若「缺失/不可读」（plan is
@@ -2274,11 +2320,10 @@ def _subtitle_prepare_stage(video_data: dict[Path, dict],
             result = client.upload(analyze_source, task_id=task_id,
                                    dest_path=remote_video)
             task_id = result["task_id"]
-            # 首次建任务后回写全部输入目录：多输入共用同一任务（对齐
-            # audio_translate），避免 .vt_task_id 不一致导致 Step 2 报错
-            run_task_id = task_id
+            # 注意：此处不回写 .vt_task_id——回写前必须完成「字幕分析 +
+            # 必需产物下载」，否则分析/下载失败会留下毒 id（下一轮复用必 404）。
+            # 内存里先记住，成功收尾（下方）才落盘。
             id_targets = list(dict.fromkeys([*all_input_paths, video_path]))
-            _save_task_id_all(id_targets, task_id, task_id_dir=task_id_dir)
             print(f"远程字幕分析: {video_path.name}（GPU）...")
             _run_remote_script(client, "subtitle_stage.py",
                                ["analyze", remote_video], task_id, "字幕分析")
@@ -2306,6 +2351,9 @@ def _subtitle_prepare_stage(video_data: dict[Path, dict],
                                  analyzer_fp=(plan_saved or {})
                                  .get('analyzer_fp'))
             print(f"  字幕计划已保存: {plan_file}")
+            # 分析 + 必需产物全部落地：此刻任务确定可用，才回写 task_id
+            run_task_id = task_id
+            _save_task_id_all(id_targets, task_id, task_id_dir=task_id_dir)
             effective[video_path] = True
         except KeyboardInterrupt:
             raise
