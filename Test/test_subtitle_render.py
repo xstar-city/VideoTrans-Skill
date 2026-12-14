@@ -7,6 +7,8 @@
   scale、包络 ± buffer 外扩（擦除掩蔽）
 - 字体解析：静态优先 / VF 字重挂载 / 缺字形回退告警 / 目录兜底
 - 排版：包络高均分 / 宽度自然舒展换行 / 行数上限收缩下限 / 复杂脚本整段
+- 字号统一（2026-12-14 裁决）：uniform_font_px 最小值口径 / 短长 cue
+  同字号 / 旧行为半档跳变固化 / force_px 渲染路径
 - 擦除掩蔽显示窗外延：_extend_cue_windows 时间外扩与相邻对分钳制
 - 渲染层：全帧尺寸 / 水平画面居中 / 垂直底对齐包络底 / 填充色
 - burn_subtitles：帧数保持 / 时间窗精确 / 音轨透传 / 空文本与无轨迹告警
@@ -625,6 +627,135 @@ class TestRenderLayer(unittest.TestCase):
 
 
 # ============================================================
+# 字号统一（2026-12-14 裁决：全片统一字号）
+# ============================================================
+
+# 1080p 画面 + 分析分辨率同尺寸（scale=1）：补丁同高（box_h 130），
+# 一条短 cue（1 行档 104px 单行放得下）与一条 51 字长 cue（1 行档放
+# 不下必换 2 行）。统一字号 = 长 cue 的 2 行可容字号（66），短 cue 也
+# 用 66——不再出现长 cue 掉到 52（2 行档减半）而短 cue 104 的跳变。
+META_1080P = {
+    'version': 'style-meta-v1',
+    'analyze_size': [1920, 1080],
+    'analyze_fps': 25.0,
+    'render_rules': {},
+    'fonts': META['fonts'],
+    'tracks': [
+        {'track_id': 't-001', 'start_frame': 26, 'end_frame': 50,
+         'envelope': [700.0, 1220.0, 950.0, 1050.0], 'text': '原文1',
+         'style': META['tracks'][0]['style']},
+        {'track_id': 't-002', 'start_frame': 126, 'end_frame': 163,
+         'envelope': [700.0, 1220.0, 950.0, 1050.0], 'text': '原文2',
+         'style': META['tracks'][0]['style']},
+    ],
+}
+LONG_TEXT = '这是一条需要换行显示的中文长句内容' * 3  # 51 字
+
+
+@unittest.skipUnless(HAVE_FONTS, '字体包目录缺失')
+class TestUniformFontPx(unittest.TestCase):
+
+    def setUp(self):
+        self.r = sr.SubtitleLayerRenderer(META_1080P, 1920, 1080, FONT_DIR)
+        self.box, self.style = self.r.anchor_for_cue(
+            {'index': 1, 'start_ms': 1000, 'end_ms': 2000, 'text': 'x'})
+        from PIL import Image, ImageDraw
+        self.draw = ImageDraw.Draw(Image.new('RGB', (1, 1)))
+
+    def _cues(self):
+        # 轨迹 t-001 = 1.0~2.0s、t-002 = 5.0~6.52s（帧 126~163 @25fps）
+        return [{'index': 1, 'start_ms': 1000, 'end_ms': 2000,
+                 'text': '你好世界'},
+                {'index': 2, 'start_ms': 5000, 'end_ms': 6500,
+                 'text': LONG_TEXT}]
+
+    def _legacy_fit(self, text):
+        """镜像 render(force_px=None) 的旧路径（行数档位字号）。"""
+        cfg = self.r._render_cfg(self.style)
+        cfg.pop('font_px', None)
+        return self.r._fit_text_layout(
+            self.draw, text, int(1920 * 0.9), self.box[3] - self.box[1], cfg)
+
+    def _forced_fit(self, text, force_px):
+        cfg = self.r._render_cfg(self.style)
+        cfg.pop('font_px', None)
+        cfg['font_px'] = int(force_px)
+        return self.r._fit_text_layout(
+            self.draw, text, int(1920 * 0.9), self.box[3] - self.box[1], cfg)
+
+    def test_uniform_bounded_by_hardest_cue(self):
+        # 统一字号 = 各参与 cue 最大可容字号的**最小值**：长 cue 1 行档
+        # 放不下（2 行可容 66），短 cue 1 行档 104 可容 → 统一 66
+        self.assertEqual(self.r.uniform_font_px(self._cues()), 66)
+
+    def test_empty_entries_returns_none(self):
+        # 空文本 / 无锚条目不参与；无参与条目 → None（退化为旧行为）
+        self.assertIsNone(self.r.uniform_font_px([]))
+        self.assertIsNone(self.r.uniform_font_px(
+            [{'index': 1, 'start_ms': 1000, 'end_ms': 2000, 'text': '  '}]))
+
+    def test_uniform_excludes_overflow_cue(self):
+        # 缩至下限仍放不下的条目被排除（不参与最小值），渲染期另行告警
+        cues = self._cues() + [{'index': 3, 'start_ms': 5000, 'end_ms': 6500,
+                                'text': '汉' * 400}]
+        self.assertEqual(self.r.uniform_font_px(cues), 66)
+
+    def test_short_and_long_cue_same_size(self):
+        # 统一字号路径：短 cue 与 51 字长 cue 排版字号一致
+        force_px = self.r.uniform_font_px(self._cues())
+        short = self._forced_fit('你好世界', force_px)
+        long_ = self._forced_fit(LONG_TEXT, force_px)
+        self.assertIsNotNone(short)
+        self.assertIsNotNone(long_)
+        self.assertEqual(short[2], 66)
+        self.assertEqual(long_[2], 66)
+        self.assertEqual(len(short[0]), 1)
+        self.assertEqual(len(long_[0]), 2)
+
+    def test_legacy_long_cue_halves_size(self):
+        # 旧行为（force_px=None）的跳变：短 cue 104（1 行档）、长 cue 52
+        # （2 行档减半）——本用例固化「旧行为存在」这个事实，新行为
+        # 不再有此差（上一条）
+        self.assertEqual(self._legacy_fit('你好世界')[2], 104)
+        self.assertEqual(self._legacy_fit(LONG_TEXT)[2], 52)
+
+    def test_render_forced_no_halving_in_ink(self):
+        # 渲染层面：force_px 下长 cue 两行墨迹高均显著大于半档
+        # （旧路径 2 行档 52px 字号，统一后 66px）
+        img, warns = self.r.render(LONG_TEXT, self.box, self.style,
+                                   force_px=66)
+        self.assertEqual(warns, [])
+        band_hs = _ink_band_heights(img)
+        self.assertEqual(len(band_hs), 2)
+        for h in band_hs:
+            self.assertGreater(h, 40, f'行墨迹高 {h} 疑为半档字号')
+
+    def test_render_force_px_overflow_returns_none(self):
+        # force_px 路径仍按 min_font_ratio 收缩；缩至下限仍超行数 → None
+        img, warns = self.r.render('汉' * 400, self.box, self.style,
+                                   force_px=66)
+        self.assertIsNone(img)
+        self.assertEqual(len(warns), 1)
+        self.assertIn('放不下', warns[0])
+
+
+def _ink_band_heights(img):
+    """全帧 RGBA 层的逐行墨迹带高（按 y 扫描 alpha 非零行，间隙 ≤2px
+    视为同一行；用于量每行字面的实际字高）。"""
+    alpha = img.getchannel('A')
+    w, h = img.size
+    bands = []
+    for y in range(h):
+        if not any(alpha.getpixel((x, y)) for x in range(0, w, 2)):
+            continue
+        if bands and y - bands[-1][1] <= 2:
+            bands[-1][1] = y
+        else:
+            bands.append([y, y])
+    return [b[1] - b[0] + 1 for b in bands]
+
+
+# ============================================================
 # 端到端：burn_subtitles（真 ffmpeg）
 # ============================================================
 
@@ -746,6 +877,44 @@ class TestAssemblePlain(unittest.TestCase):
         self.assertGreater(ink_brightness(out, 3.8, self.dir), 200)
         self.assertGreater(ink_brightness(out, 4.2, self.dir), 200)
         self.assertLess(ink_brightness(out, 2.5, self.dir), 100)
+
+    def test_assemble_uniform_font_computed_once_across_segments(self):
+        # 字号统一跨段只算一次：段1 只有短 cue（段内各算 → 104），段2
+        # 有长 cue（段内各算 → 52）；全量一次算 = 66，两段都用 66——
+        # 逐段各算的话段1 字号会与段2 不同（跨段跳变）
+        seg1, seg2 = self.dir / 'seg1.mp4', self.dir / 'seg2.mp4'
+        make_video(seg1, w=1920, h=1080, dur=4.0, color='0x204060')
+        make_video(seg2, w=1920, h=1080, dur=4.0, color='0x602040')
+        meta = json.loads(json.dumps(META_1080P))
+        srt = ("1\n00:00:01,000 --> 00:00:02,000\n你好世界\n\n"
+               f"2\n00:00:05,000 --> 00:00:06,500\n{LONG_TEXT}\n")
+        r = sr.SubtitleLayerRenderer(meta, 1920, 1080, FONT_DIR)
+        entries = sr.parse_srt(srt)
+        self.assertEqual(r.uniform_font_px(entries), 66)
+        # 段1 子集（仅短 cue）单独算 → 104；段2 子集 → 66；两者不等，
+        # 证明「只算一次（全量 66）」与逐段各算在行为上可区分
+        self.assertEqual(r.uniform_font_px(entries[:1]), 104)
+        self.assertEqual(r.uniform_font_px(entries[1:]), 66)
+        out = self.dir / 'assembled.mp4'
+        warnings = []
+        reason = sr.assemble_subtitled_video(
+            [seg1, seg2], [0.0, 4.0], srt, meta, FONT_DIR, out,
+            warnings=warnings)
+        self.assertIsNone(reason)
+        self.assertEqual(warnings, [])
+        self.assertEqual(sr.count_video_frames(out), 200)
+        # 段1 短 cue 的墨迹高度按全量统一字号 66 渲染（单行字面 ~60 行）；
+        # 若逐段各算会用 104（字面 ~101 行）——以此区分「只算一次」
+        frame = self.dir / 'seg1_frame.png'
+        grab_frame(out, 1.5, frame)
+        from PIL import Image
+        im = Image.open(frame).convert('RGB')
+        rows = [y for y in range(900, 1080)
+                if any(min(im.getpixel((x, y))) > 120
+                       for x in range(600, 1300, 4))]
+        self.assertTrue(rows, '段1 字幕区未检出墨迹')
+        self.assertLess(max(rows) - min(rows) + 1, 80,
+                        '段1 字幕按段内字号（104）渲染，统一字号未跨段共用')
 
     def test_reason_on_missing_segment(self):
         reason = sr.assemble_subtitled_video(

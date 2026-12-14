@@ -44,6 +44,12 @@ SUB_TRACK_BUFFER 20/15 分析 px）× scale，时间 = 轨迹区间 ± pad 帧
 （_extend_cue_windows，相邻非空 cue 中点对分防叠字，空条目不挡道）。
 目的：擦除补丁整个压在字幕底下，掩盖贴回跳变。
 
+字号统一（2026-12-14 用户裁决）：贴字字号全片统一——入口先全局计算
+「所有 cue 均放得下」的最大统一字号（各 cue 自身补丁 1 行档字号为上界、
+取其最小值），长句不再因换行档位掉字号；擦除补丁露出部分为擦净底，
+不再要求字块盖满补丁。原 2026-12-12「按补丁高均分」口径保留为
+force_px 缺省时的旧行为。
+
 输入契约：
 - 渲染 SRT：时间跨度 = 原字幕时间、文本 = 译文（规范 9）。⚠ 其精确形态
   待窗口B定稿（「渲染就绪 SRT」）——当前按普通 SRT 对接，条目与
@@ -880,14 +886,58 @@ class SubtitleLayerRenderer:
             s = int(s * 0.9)
         return None
 
+    def uniform_font_px(self, entries: list[dict]) -> Optional[int]:
+        """全片统一字号：所有参与 cue 均放得下的最大字号（2026-12-14 裁决）。
+
+        逐条目求自身「最大可容纳字号」——以补丁 1 行档字号
+        int(box_h × font_size_ratio) 为上界，按 render(force_px) 同款
+        超限收缩（wrap_w = 帧宽 × wrap_width_ratio、max_lines、0.9 步进、
+        min_font_ratio 下限）求最大可放字号。anchor 为 None / 空文本的
+        条目不参与（与烧录循环跳过口径一致）；缩至下限仍放不下的条目
+        也不参与（留给渲染期 overflow 告警，统一字号计算内不硬失败）。
+        返回参与条目的最小值；无参与条目返回 None（render 退化为按
+        补丁高均分的旧行为）。
+        """
+        ratio = float(self.rules['font_size_ratio'])
+        wrap_w = int(self.frame_w * self.rules['wrap_width_ratio'])
+        # draw 只用于测宽：临时小图上建 ImageDraw，不开全帧 RGBA
+        draw = ImageDraw.Draw(Image.new('RGB', (1, 1)))
+        best: Optional[int] = None
+        for cue in entries:
+            text = (cue.get('text') or '').strip()
+            if not text:
+                continue
+            anchor = self.anchor_for_cue(cue)
+            if anchor is None:
+                continue
+            box, style = anchor
+            box_h = box[3] - box[1]
+            cfg = self._render_cfg(style)
+            cfg.pop('font_px', None)  # 擦除掩蔽：字号不取墨迹高度锁定
+            cfg['font_px'] = int(max(1, box_h * ratio))  # 1 行档字号为上界
+            fit = self._fit_text_layout(draw, text, wrap_w, box_h, cfg)
+            if fit is None:
+                continue  # 缩至下限仍放不下：不参与（渲染期再告警）
+            size = int(fit[2])
+            best = size if best is None else min(best, size)
+        return best
+
     def render(self, text: str, box: tuple[float, float, float, float],
-               style: Optional[dict]) -> tuple[Optional[Image.Image], list[str]]:
+               style: Optional[dict], *,
+               force_px: Optional[int] = None
+               ) -> tuple[Optional[Image.Image], list[str]]:
         """把一条文本渲染成全帧 RGBA 贴字层——规范 3 / 8 的绘制载体。
 
         水平画面居中（center_x）；填充 = cfg.color、描边宽 = cfg.stroke_px、
         描边色 = cfg.stroke_color、底影 = (shadow_px 偏移,
         default_stroke_color)。（擦除掩蔽：box = 包络 ± buffer 的擦除
-        补丁，字号按补丁高均分、块竖向居中于补丁（恰满时铺满））
+        补丁，块竖向居中于补丁）
+
+        force_px：全片统一字号（2026-12-14 裁决，入口由
+        uniform_font_px 全局算出）。非空时跳过行数档位字号、直接以
+        force_px 起步，超限仍按 wrap_w / max_lines / 0.9 步进 /
+        min_font_ratio 收缩，仍放不下返回 (None, 告警)。为空时保持
+        按补丁高均分的行数档位旧行为（兼容旧调用与单测）。
         放不下（缩至下限仍超行数）返回 (None, 告警)。
         """
         x0, y0, x1, y1 = box
@@ -896,6 +946,9 @@ class SubtitleLayerRenderer:
         # 擦除掩蔽：弃用墨迹高度锁定（font_px），字号改按补丁高均分
         # ——行数恰满时行高×行数=补丁高；不足时 render 竖向居中补丁。
         cfg.pop('font_px', None)
+        if force_px:
+            # 字号统一：全片统一字号起步，走高度锁定分支的超限收缩
+            cfg['font_px'] = int(force_px)
         wrap_w = int(self.frame_w * self.rules['wrap_width_ratio'])
         center_x = self.frame_w / 2.0
         img = Image.new('RGBA', (self.frame_w, self.frame_h), (0, 0, 0, 0))
@@ -991,7 +1044,8 @@ def _extend_cue_windows(entries: list[dict], fps: float,
 
 def _collect_cue_layers(renderer: SubtitleLayerRenderer, entries: list[dict],
                         offset_s: float, duration_s: float,
-                        png_dir: Path) -> tuple[list[tuple[Path, float, float]],
+                        png_dir: Path, force_px: Optional[int] = None
+                        ) -> tuple[list[tuple[Path, float, float]],
                                                 dict]:
     """渲染本时间轴（[0, duration_s]）内的 cue 层 PNG。
 
@@ -999,6 +1053,9 @@ def _collect_cue_layers(renderer: SubtitleLayerRenderer, entries: list[dict],
     片段，片段模式正常）静默跳过——**窗口归属先行**（空文本等条目级
     缺陷也只在其窗口所在段计数，跨段条目不重复计）。返回
     ([(png, 起, 止)] 本地时间轴窗口, 跳过计数 dict)。
+
+    force_px：全片统一字号（调用方由 uniform_font_px 全局算好一次，
+    跨段装配全段共用），原样转发给每条 cue 的 render。
 
     跳过计数按**条目序号集合**累计（同一条目跨段只算一次），由调用方
     跨段合并后经 _emit_skip_warnings 统一告警（02 契约「总数一条」
@@ -1022,7 +1079,7 @@ def _collect_cue_layers(renderer: SubtitleLayerRenderer, entries: list[dict],
             counts['no_anchor'].add(cue['index'])
             continue
         box, style = anchor
-        img, _cue_warns = renderer.render(text, box, style)
+        img, _cue_warns = renderer.render(text, box, style, force_px=force_px)
         if img is None:
             counts['overflow'].add(cue['index'])
             continue
@@ -1079,11 +1136,15 @@ def burn_subtitles(video_in, srt, style_meta, fonts_dir, out_path,
     has_audio = probe_has_audio(video_in)
     renderer = SubtitleLayerRenderer(meta, frame_w, frame_h, fonts_dir)
     _extend_cue_windows(entries, meta['analyze_fps'], duration)
+    # 字号统一（2026-12-14 裁决）：入口算一次全片统一字号，逐 cue 共用
+    # ——锚基于外延后的 cue 窗口，与渲染循环匹配口径一致
+    force_px = renderer.uniform_font_px(entries)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='subburn_') as td:
         tmpdir = Path(td)
         cue_windows, counts = _collect_cue_layers(
-            renderer, entries, float(timeline_offset_s), duration, tmpdir)
+            renderer, entries, float(timeline_offset_s), duration, tmpdir,
+            force_px=force_px)
         _emit_skip_warnings(renderer, counts)
         tmp_out = out_path.with_name(
             out_path.stem + _BURNING_SUFFIX + out_path.suffix)
@@ -1205,6 +1266,10 @@ def assemble_subtitled_video(segment_videos, segment_starts_s, srt,
     entries = parse_srt(_read_text_source(srt))
     renderer = SubtitleLayerRenderer(meta, frame_w, frame_h, fonts_dir)
     _extend_cue_windows(entries, meta['analyze_fps'], expect_duration)
+    # 字号统一（2026-12-14 裁决）：全量条目算一次、全段共用——anchor
+    # 匹配按时间窗，与片段切分无关，逐段各算会因段内条目子集不同而
+    # 得到不同字号（跨段字号跳变）
+    force_px = renderer.uniform_font_px(entries)
 
     out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1223,7 +1288,8 @@ def assemble_subtitled_video(segment_videos, segment_starts_s, srt,
                     zip(segments, infos, starts)):
                 windows, counts = _collect_cue_layers(
                     renderer, entries, start,
-                    inf['duration_s'] or 1e9, tmpdir / f'seg{i}')
+                    inf['duration_s'] or 1e9, tmpdir / f'seg{i}',
+                    force_px=force_px)
                 _merge_skip_counts(totals, counts)
                 seg_windows.append(windows)
                 seg_parts, cur = _overlay_chain(
@@ -1381,6 +1447,8 @@ def assemble_splice_subtitled(
     entries = parse_srt(_read_text_source(srt))
     renderer = SubtitleLayerRenderer(meta, out_w, out_h, fonts_dir)
     _extend_cue_windows(entries, meta['analyze_fps'], duration)
+    # 字号统一（2026-12-14 裁决）：入口算一次，贴字层全时间轴共用
+    force_px = renderer.uniform_font_px(entries)
 
     out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1391,7 +1459,7 @@ def assemble_splice_subtitled(
         try:
             # 贴字层（全局时间轴，不裁段边界；offset=0）
             cue_windows, counts = _collect_cue_layers(
-                renderer, entries, 0.0, duration, tmpdir)
+                renderer, entries, 0.0, duration, tmpdir, force_px=force_px)
             _emit_skip_warnings(renderer, counts)
             png_input = 1 + len(segments)
             parts, cur = _overlay_chain(
