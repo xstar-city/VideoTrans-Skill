@@ -894,7 +894,9 @@ class SubtitleLayerRenderer:
         超限收缩（wrap_w = 帧宽 × wrap_width_ratio、max_lines、0.9 步进、
         min_font_ratio 下限）求最大可放字号。anchor 为 None / 空文本的
         条目不参与（与烧录循环跳过口径一致）；缩至下限仍放不下的条目
-        也不参与（留给渲染期 overflow 告警，统一字号计算内不硬失败）。
+        也不参与——此类条目渲染期在统一字号收缩区间内放得下时会以小于
+        统一值的字号渲染（静默），仍放不下才 overflow 告警。
+        统一字号计算内不硬失败。
         返回参与条目的最小值；无参与条目返回 None（render 退化为按
         补丁高均分的旧行为）。
         """
