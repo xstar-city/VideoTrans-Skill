@@ -1522,6 +1522,22 @@ def _lipsync_process_language_union(
     sub_plan_file = subu.plan_path(segments_dir)
     style_meta_src = subu.style_meta_path(segments_dir)
     render_ready_srt = lang_segments / _RENDER_READY_SRT_FILENAME
+    # 擦除在服务端完成、客户端最后一次文件同步发生在擦除之前：-r -l 续跑
+    # 到装配期时本地可能尚未拉到 render_ready.srt（服务端擦除入口守卫已
+    # 生成）。本地缺失则向服务端补拉一次；服务端也没有时静默放弃，仍走
+    # 下游既有「缺失不贴字」警告，不新增失败路径。产物类下载走原子包装
+    # （直写留半截文件会被装配幂等 mtime 闸误判已生成）。
+    if not render_ready_srt.is_file():
+        try:
+            _atomic_download(
+                client, task_id,
+                _lipsync_remote_rel(dest_dir, lang_dir_name,
+                                    _RENDER_READY_SRT_FILENAME),
+                local_path=render_ready_srt)
+            print(f"  [贴字] 渲染就绪 SRT 本地缺失，已从服务端补拉: "
+                  f"{render_ready_srt.name}")
+        except Exception:
+            pass
     components = ctx['components']
     containers = ctx['containers']
     span_by_index = {s.get('index'): s for s in plan.get('spans') or []}
