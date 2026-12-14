@@ -3,9 +3,9 @@
 
 服务端化后的编排测试：fake RemoteScriptClient 记录 upload/run/wait/download/
 delete 调用，frames_provider 注入伪造帧。覆盖上传/执行/下载/清理全链参数、
-task_id 复用与自动建任务、remote_prefix、fallback 两路、wait/download 失败、
-非法 corner、stat_scores 注入、片头帧常量、client 为 None 防御、
-模块不再含网关符号。
+独立任务链式建任务（不复用主任务 id）、fallback 两路、wait/download 失败、
+失败日志透出 HTTP 状态码、非法 corner、stat_scores 注入、片头帧常量、
+client 为 None 防御、模块不再含网关符号。
 
 跑法：
     cd 对外客户端 && PYTHONIOENCODING=utf-8 \
@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import sys
+import types
 import unittest
 from pathlib import Path
 
@@ -115,7 +116,7 @@ class TestSelectLogoCorner(unittest.TestCase):
         """正常：六字段齐全；上传 4 帧、执行 stage、等待、下载、清理。"""
         client = _FakeClient(payload=_ok_payload())
         result = select_logo_corner(
-            "fake.mp4", client=client, task_id="t0",
+            "fake.mp4", client=client,
             frames_provider=_fake_frames, stat_scores={"tr": 0.001})
         self.assertIsInstance(result, dict)
         for key in ("corner", "reason", "model", "vision_corner", "detected", "stat_scores"):
@@ -132,8 +133,8 @@ class TestSelectLogoCorner(unittest.TestCase):
         self.assertIn("logo_frames", args)
         self.assertIn("--stat-scores", args)
         self.assertEqual(json.loads(_stat_arg(args)), {"tr": 0.001})
-        self.assertTrue(_out_arg(args).endswith("segments/logo-corner.json"))
-        self.assertEqual(task_id, "t0")
+        self.assertEqual(_out_arg(args), "segments/logo-corner.json")
+        self.assertEqual(task_id, "task-1")               # 独立任务：首帧上传建的任务 id
         self.assertEqual(len(client.waits), 1)
         self.assertEqual(client.downloads[0][1], "segments/logo-corner.json")
         # 统一时间线：4 次上传 → 执行 → 等待 → 下载；delete 位于 download 之后
@@ -144,37 +145,23 @@ class TestSelectLogoCorner(unittest.TestCase):
             [c[0] for c in client.calls].index("download"))
         # 清理了帧目录与结果文件
         self.assertEqual(len(client.deletes), 1)
-        self.assertIn("logo-corner.json", client.deletes[0]["files"][0])
+        self.assertEqual(client.deletes[0]["files"][0], "segments/logo-corner.json")
         self.assertIn("logo_frames", client.deletes[0]["dirs"])
 
-    def test_task_id_reused(self):
-        """task_id 复用：传 t0 时全部 upload 带 t0；不传时首帧自动建任务后续复用。"""
+    def test_independent_task_chain(self):
+        """独立任务链式：首帧 upload task_id=None 自动建任务，后续帧复用其 id。"""
         client = _FakeClient(payload=_ok_payload())
-        select_logo_corner("fake.mp4", client=client, task_id="t0",
+        select_logo_corner("fake.mp4", client=client,
                            frames_provider=_fake_frames, stat_scores={})
-        self.assertTrue(all(u[1] == "t0" for u in client.uploads))
-
-        client2 = _FakeClient(payload=_ok_payload())
-        select_logo_corner("fake.mp4", client=client2, task_id=None,
-                           frames_provider=_fake_frames, stat_scores={})
-        self.assertIsNone(client2.uploads[0][1])                 # 首帧无 task_id
-        self.assertTrue(all(u[1] is not None for u in client2.uploads[1:]))  # 后续复用
-
-    def test_remote_prefix(self):
-        """remote_prefix：run --out 与 download 路径都带前缀。"""
-        client = _FakeClient(payload=_ok_payload())
-        select_logo_corner("fake.mp4", client=client, task_id="t0",
-                           remote_prefix="《片》_a1",
-                           frames_provider=_fake_frames, stat_scores={})
-        self.assertEqual(_out_arg(client.runs[0][1]),
-                         "《片》_a1/segments/logo-corner.json")
-        self.assertEqual(client.downloads[0][1],
-                         "《片》_a1/segments/logo-corner.json")
+        self.assertIsNone(client.uploads[0][1])                    # 首帧无 task_id（自动建任务）
+        first_task = "task-1"                                      # fake 首帧返回值
+        self.assertTrue(all(u[1] == first_task for u in client.uploads[1:]))
+        self.assertEqual(client.runs[0][2], first_task)            # 执行也挂同一个独立任务
 
     def test_fallback_payload_returns_none(self):
         """服务端 status=fallback → 返回 None。"""
         client = _FakeClient(payload={"status": "fallback", "corner": None})
-        result = select_logo_corner("fake.mp4", client=client, task_id="t0",
+        result = select_logo_corner("fake.mp4", client=client,
                                     frames_provider=_fake_frames, stat_scores={})
         self.assertIsNone(result)
 
@@ -183,26 +170,116 @@ class TestSelectLogoCorner(unittest.TestCase):
         client = _FakeClient(payload=_ok_payload(),
                              wait_raises=TimeoutError("read timeout"))
         self.assertIsNone(select_logo_corner(
-            "fake.mp4", client=client, task_id="t0",
+            "fake.mp4", client=client,
             frames_provider=_fake_frames, stat_scores={}))
 
         client2 = _FakeClient(payload=_ok_payload(),
                               download_raises=RuntimeError("404"))
         self.assertIsNone(select_logo_corner(
-            "fake.mp4", client=client2, task_id="t0",
+            "fake.mp4", client=client2,
             frames_provider=_fake_frames, stat_scores={}))
+
+    def test_http_status_code_in_failure_log(self):
+        """失败日志透出 HTTP 状态码（403/404/409 现场可辨），仍返回 None。"""
+        import io
+        from contextlib import redirect_stdout
+
+        class _HttpError(Exception):
+            response = types.SimpleNamespace(status_code=403)
+
+        client = _FakeClient(payload=_ok_payload(), wait_raises=_HttpError("forbidden"))
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            result = select_logo_corner(
+                "fake.mp4", client=client,
+                frames_provider=_fake_frames, stat_scores={})
+        self.assertIsNone(result)
+        self.assertIn("(403)", buf.getvalue())
+
+    def test_http_detail_in_failure_log(self):
+        """失败日志透出响应体 detail（区分白名单/可见性/占用闸门），含状态码。"""
+        import io
+        from contextlib import redirect_stdout
+
+        class _Resp:
+            status_code = 403
+
+            def json(self):
+                return {"detail": "脚本不在白名单内: logo_corner_stage.py"}
+
+        class _HttpError(Exception):
+            response = _Resp()
+
+        client = _FakeClient(payload=_ok_payload(), wait_raises=_HttpError("forbidden"))
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            result = select_logo_corner(
+                "fake.mp4", client=client,
+                frames_provider=_fake_frames, stat_scores={})
+        self.assertIsNone(result)
+        out = buf.getvalue()
+        self.assertIn("(403)", out)
+        self.assertIn("脚本不在白名单内", out)
+
+    def test_http_detail_missing_or_truncated(self):
+        """detail 解析失败不打冒号段；超长 detail 截断到 160 字符。"""
+        import io
+        from contextlib import redirect_stdout
+
+        class _BadJsonResp:
+            status_code = 403
+
+            def json(self):
+                raise ValueError("no json")
+
+        class _BadJsonError(Exception):
+            response = _BadJsonResp()
+
+        client = _FakeClient(payload=_ok_payload(), wait_raises=_BadJsonError("x"))
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            result = select_logo_corner(
+                "fake.mp4", client=client,
+                frames_provider=_fake_frames, stat_scores={})
+        self.assertIsNone(result)
+        out = buf.getvalue()
+        self.assertIn("(403)", out)
+        self.assertNotIn("：", out)              # 无 detail → 不加全角冒号段
+
+        long_detail = "长" * 200
+
+        class _LongResp:
+            status_code = 409
+
+            def json(self):
+                return {"detail": long_detail}
+
+        class _LongError(Exception):
+            response = _LongResp()
+
+        client2 = _FakeClient(payload=_ok_payload(), wait_raises=_LongError("x"))
+        buf2 = io.StringIO()
+        with redirect_stdout(buf2):
+            result2 = select_logo_corner(
+                "fake.mp4", client=client2,
+                frames_provider=_fake_frames, stat_scores={})
+        self.assertIsNone(result2)
+        out2 = buf2.getvalue()
+        self.assertIn("(409)", out2)
+        self.assertIn("长" * 160, out2)          # 前 160 字符保留
+        self.assertNotIn("长" * 161, out2)       # 超出部分被截断
 
     def test_invalid_corner_in_payload_returns_none(self):
         """payload status=ok 但 corner 非法 → None。"""
         client = _FakeClient(payload={"status": "ok", "corner": "center"})
         self.assertIsNone(select_logo_corner(
-            "fake.mp4", client=client, task_id="t0",
+            "fake.mp4", client=client,
             frames_provider=_fake_frames, stat_scores={}))
 
     def test_stat_scores_injection(self):
         """stat_scores 注入：传值原样进 --stat-scores；None 时走本地 compute（注入缝）。"""
         client = _FakeClient(payload=_ok_payload())
-        select_logo_corner("fake.mp4", client=client, task_id="t0",
+        select_logo_corner("fake.mp4", client=client,
                            frames_provider=_fake_frames, stat_scores={"tr": 0.5})
         self.assertEqual(json.loads(_stat_arg(client.runs[0][1])), {"tr": 0.5})
 
@@ -211,7 +288,7 @@ class TestSelectLogoCorner(unittest.TestCase):
         logo_vision_select.compute_corner_scores = lambda _p: {}
         try:
             client2 = _FakeClient(payload=_ok_payload())
-            select_logo_corner("fake.mp4", client=client2, task_id="t0",
+            select_logo_corner("fake.mp4", client=client2,
                                frames_provider=_fake_frames, stat_scores=None)
         finally:
             logo_vision_select.compute_corner_scores = orig

@@ -5,9 +5,11 @@
 低清抽帧、逐帧上传与结果映射，无需任何网关凭据。
 
 职责分工：
-- 客户端（本模块）：ffmpeg 低清抽帧 → 逐帧上传任务目录 logo_frames/ →
+- 客户端（本模块）：ffmpeg 低清抽帧 → 逐帧上传独立选角任务的 logo_frames/ →
   远程执行 logo_corner_stage.py → 下载 segments/logo-corner.json → 映射为
-  选角结果或 None；下载后尽力清理帧目录与结果文件。
+  选角结果或 None；下载后尽力清理帧目录与结果文件。选角使用独立任务（首帧
+  上传自动建任务），不复用调用方主任务 id：不覆盖主任务元数据、不随主任务
+  归档/恢复。
 - 服务端（logo_corner_stage.py）：视觉模型选角 + 统计硬守卫改判；帧缺失/
   网关失败/超时/解析失败一律 status=fallback。
 
@@ -78,27 +80,49 @@ def _extract_frames_to_dir(video_path, out_dir) -> list[Path]:
     return frames
 
 
-def select_logo_corner(video_path, *, client, task_id=None, remote_prefix="",
-                       stat_scores=None, frames_provider=None,
+def _response_detail(exc, limit: int = 160) -> str:
+    """提取 HTTP 错误响应体的 detail 字段（现场分辨白名单/可见性/占用闸门）。
+
+    FastAPI HTTPException 的 body 形如 {"detail": "..."}；截断到 limit 字符、
+    压平换行；响应缺失/解析失败/detail 非字符串返回空串。
+    """
+    resp = getattr(exc, "response", None)
+    if resp is None:
+        return ""
+    try:
+        payload = resp.json()
+    except Exception:
+        return ""
+    detail = payload.get("detail") if isinstance(payload, dict) else None
+    if not isinstance(detail, str):
+        return ""
+    return " ".join(detail.split())[:limit]
+
+
+def select_logo_corner(video_path, *, client, stat_scores=None,
+                       frames_provider=None,
                        wait_timeout=600.0) -> dict | None:
     """视觉选角（服务端执行）：返回 {"corner", "reason", "model",
     "vision_corner", "detected", "stat_scores"} 或 None（任何失败不抛异常）。
 
     参数：
         client: RemoteScriptClient（调用方已 resolve 的服务端客户端）。
-        task_id: 复用已有任务；None 时首帧上传自动建任务。
-        remote_prefix: 任务目录内子目录前缀（翻译管线为 dest_dir；独立工具为空）。
         stat_scores: 四角统计 score；None 时本地 compute_corner_scores 现算
             （失败得空 dict，不阻断视觉——守卫在服务端按空跳过）。
         frames_provider / wait_timeout: 测试注入缝与等待上限。
+
+    选角使用独立任务（首帧上传自动建任务），不复用调用方主任务 id：不覆盖
+    主任务元数据、不随主任务归档/恢复；节点被其他任务占用时 /run 返回 409，
+    本函数按失败回退统计选角。
 
     返回字段与服务端 logo-corner.json 的 ok 终态一一对应；fallback/任何
     异常返回 None（调用方回退统计选角）。打印不出现模型名。
     """
     if client is None:
         return None
-    resolved_task = task_id
-    result_rel = None
+    resolved_task = None
+    # 结果文件相对路径恒定；在 try 前赋值使任何已建任务的失败路径都能触发 finally 清理
+    result_rel = f"segments/{_RESULT_FILENAME}"
     try:
         # 统计 score：失败得空 dict，不阻断视觉（守卫在服务端按空跳过）
         if stat_scores is None:
@@ -118,7 +142,7 @@ def select_logo_corner(video_path, *, client, task_id=None, remote_prefix="",
                 print("[logo选角] 抽帧为空，回退统计选角")
                 return None
 
-            # 逐帧上传任务目录 logo_frames/（首帧自动建任务）
+            # 逐帧上传独立选角任务 logo_frames/（首帧自动建任务，后续帧链式复用）
             for i, frame in enumerate(frames, 1):
                 info = client.upload(
                     frame, task_id=resolved_task,
@@ -129,8 +153,6 @@ def select_logo_corner(video_path, *, client, task_id=None, remote_prefix="",
                 return None
 
             # 远程执行服务端选角 stage（视觉调用 + 统计硬守卫在服务端）
-            result_rel = (f"{remote_prefix}/segments/{_RESULT_FILENAME}"
-                          if remote_prefix else f"segments/{_RESULT_FILENAME}")
             client.run(_STAGE_SCRIPT,
                        ["--frames-dir", _FRAMES_DIRNAME,
                         "--stat-scores", json.dumps(stat_scores or {}, ensure_ascii=False),
@@ -158,7 +180,11 @@ def select_logo_corner(video_path, *, client, task_id=None, remote_prefix="",
         print("[logo选角] 服务端视觉选角未生效（fallback），回退统计选角")
         return None
     except Exception as exc:
-        print(f"[logo选角] 视觉选角失败（{type(exc).__name__}），回退统计选角")
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+        head = f"{type(exc).__name__}({status})" if status else type(exc).__name__
+        body = _response_detail(exc)
+        tail = f"：{body}" if body else ""
+        print(f"[logo选角] 视觉选角失败（{head}{tail}），回退统计选角")
         return None
     finally:
         # 尽力清理服务端临时件（帧目录 + 结果文件）；清理失败不影响结论

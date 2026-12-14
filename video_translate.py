@@ -3172,31 +3172,24 @@ def _sync_before_mux(video_data: dict[Path, dict],
 def _precompute_logo_corners(video_data: dict[Path, dict],
                              skipped_videos: list[Path],
                              server_url: str,
-                             task_id_dir: Path | None,
                              logo_png: Path | None,
                              burn_logo_corner: str) -> dict:
-    """mux 前批量预取视觉选角（远程 stage，逐视频一个任务）。
+    """mux 前批量预取视觉选角（逐视频一次服务端选角）。
 
-    必须在任何远程任务（口型分析等）开始前调用——服务端串行红线：客户端
-    绝不同时发两个远程任务，mux 在 Thread B 与口型分析并行，本函数若晚于
-    4a 会在 /run 上撞 409。打标关闭或显式指定角时直接返回空 dict（零开销）。
-    逐视频失败仅记 None（该视频回退统计选角），绝不抛异常、不阻断管线。
+    选角自带独立任务，与主任务解耦（主任务不存在也能选角）。必须在任何远程
+    任务（口型分析等）开始前调用——服务端串行红线：客户端绝不同时发两个远程
+    任务，mux 在 Thread B 与口型分析并行，本函数若晚于 4a 会在 /run 上撞 409。
+    打标关闭或显式指定角时直接返回空 dict（零开销）。逐视频失败仅记 None
+    （该视频回退统计选角），绝不抛异常、不阻断管线。
     """
     picks: dict = {}
     if logo_png is None or burn_logo_corner != "auto":
         return picks
     from remote_client import RemoteScriptClient
-    from audio_translate import _compute_dest_dir, _load_task_id
     client = RemoteScriptClient(server_url)
     for video_path in list(video_data.keys()) + list(skipped_videos):
         try:
-            task_id = _load_task_id(video_path, task_id_dir=task_id_dir)
-            if not task_id:
-                picks[video_path] = None
-                continue
-            picks[video_path] = select_logo_corner(
-                video_path, client=client, task_id=task_id,
-                remote_prefix=_compute_dest_dir(video_path))
+            picks[video_path] = select_logo_corner(video_path, client=client)
         except Exception as exc:
             print(f"  [logo选角] {video_path.name} 视觉选角不可用，回退统计选角"
                   f"（{type(exc).__name__}）")
@@ -3961,9 +3954,9 @@ def process_video_pipeline(
     # 并行版同样在重叠开始前一次性同步，两分支都读到一致本地状态。
     _sync_before_mux(video_data, skipped_videos, server_url, task_id_dir)
 
-    # 视觉选角批量预取（远程 stage；必须早于口型分析——服务端串行红线）
+    # 视觉选角批量预取（选角自带独立任务；必须早于口型分析——服务端串行红线）
     corner_picks = _precompute_logo_corners(
-        video_data, skipped_videos, server_url, task_id_dir,
+        video_data, skipped_videos, server_url,
         logo_png, burn_logo_corner)
 
     # 编辑重跑 × 口型成片已在：隐式续开口型阶段（2026-12-12 用户裁决，
