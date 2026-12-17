@@ -77,6 +77,7 @@ import lipsync_units as lsu
 import subtitle_union as subu
 from logo_vision_select import select_logo_corner
 from remote_client import resolve_server
+import scheduler_client
 
 
 # 品牌水印 logo 资产路径（默认水印图：透明底白标 + 描边 + 投影）
@@ -365,12 +366,17 @@ def _wait_remote_task(client, task_id: str) -> dict:
         return client.wait(task_id, poll_interval=2.0, on_progress=on_progress)
     except KeyboardInterrupt:
         # 通知服务端取消（尽力），否则节点上留占 GPU 的孤儿任务
-        print(f"\n中断信号收到，正在取消服务端口型任务 {task_id}...")
+        print(f"\n中断信号收到，正在取消服务端远程阶段任务 {task_id}...")
         try:
             client.cancel(task_id)
             print("  服务端任务已请求取消")
         except Exception as e:
             print(f"  [警告] 取消请求失败: {e}")
+        # 调度器侧任务取消（排队撤销需求/已分配转取消中）；无调度会话（--local）静默
+        try:
+            scheduler_client.cancel_active_job()
+        except Exception:
+            pass
         print(f"  task_id={task_id} 已保存，重跑可恢复。")
         raise
 
@@ -398,6 +404,11 @@ def _run_remote_script(client, script_name: str, script_args: list[str],
             print("  服务端任务已请求取消")
         except Exception as e:
             print(f"  [警告] 取消请求失败: {e}")
+        # 调度器侧任务取消（排队撤销需求/已分配转取消中）；无调度会话（--local）静默
+        try:
+            scheduler_client.cancel_active_job()
+        except Exception:
+            pass
         raise
     final_status = _wait_remote_task(client, task_id)
     return_code = final_status.get("return_code")
@@ -2101,44 +2112,117 @@ def _archive_task_after_pipeline(
     video_data: dict[Path, dict],
     server_url: str,
     task_id_dir: Path | None = None,
-):
+) -> dict:
     """在视频翻译流水线全部完成后，归档服务端任务到 US3。
 
-    从 .vt_task_id 文件读取 task_id（批量模式从 task_id_dir 读取），
-    通知服务端上传到 US3 并删除本地文件。
-    归档失败不影响已下载的翻译结果，仅打印警告。
+    P12/06 §71：missing 为空时声明完整去重集合一次；**每个不同 task_id
+    各归档一次**，不漏后续。存在 missing（任一视频读不到 task_id）时
+    完全不声明（残缺集合禁止声明），已知 ID 照旧逐个安全归档。
+    返回归档结果 dict：
+      {"declared": int, "archived": [id...], "failed": [id...],
+       "missing": [视频路径...], "declare_ok": bool}
+    missing = 读不到 task_id 的视频；declare_ok = 批次声明是否已上报
+    （无活动会话视为 True；有 missing 时跳声明为 False）；declared =
+    已声明的去重 ID 数（missing 或声明失败时为 0）。调用方据返回值决定
+    是否交付确认（部分失败/缺 ID/声明失败不得误确认）。
+    归档失败不影响已下载的翻译结果。
     """
+    summary = {
+        "declared": 0,
+        "archived": [],
+        "failed": [],
+        "missing": [],
+        "declare_ok": True,
+    }
     if not video_data:
-        return
+        return summary
+    collected: list[str] = []
     try:
         from audio_translate import _load_task_id
         from remote_client import RemoteScriptClient
 
-        first_video = next(iter(video_data))
-        task_id = _load_task_id(first_video, task_id_dir=task_id_dir)
-        if not task_id:
-            print("[归档] 未找到 task_id，跳过归档")
-            return
-
-        _log(f"--- 归档任务到 US3 ---")
-        _log(f"正在归档历史任务 (task_id={task_id})...")
-        client = RemoteScriptClient(server_url)
-        result = client.archive_task(task_id)
-        status = result.get("status", "unknown")
-        if status == "archived":
-            uploaded = result.get("uploaded", 0)
-            skipped = result.get("skipped", 0)
-            _log(f"归档完成：上传 {uploaded} 个文件，跳过 {skipped} 个已存在文件。")
-            _log(f"服务端本地文件已清理。")
-        elif status == "failed":
-            error_msg = result.get("error", "未知错误")
-            print(f"[警告] 归档失败：{error_msg}")
-            print(f"服务端本地文件已保留，后续可手动重试归档。")
-        else:
-            _log(f"归档结果：{status}")
+        seen_ids: set[str] = set()
+        for video_path in video_data:
+            try:
+                tid = _load_task_id(video_path, task_id_dir=task_id_dir)
+            except Exception as e:
+                print(f"[警告] 读取 task_id 失败（{video_path}）：{e}")
+                tid = None
+            if not tid:
+                summary["missing"].append(video_path)
+                continue
+            if tid not in seen_ids:
+                seen_ids.add(tid)
+                collected.append(tid)
     except Exception as e:
         print(f"[警告] 归档请求失败：{e}")
-        print(f"服务端本地文件已保留，不影响已下载的翻译结果。")
+        print("服务端本地文件已保留，不影响已下载的翻译结果。")
+        summary["missing"].extend(video_data.keys())
+        # 全部视频记入 missing = 残缺集合：声明必然未上报（契约一致性，
+        # 复审 P1——防御路径亦不得返回 declare_ok=True）
+        summary["declare_ok"] = False
+        return summary
+
+    if summary["missing"]:
+        print("[警告] 以下视频缺少 .vt_task_id，无法归档其服务端工作区：")
+        for video_path in summary["missing"]:
+            print(f"  - {video_path}")
+        # 残缺集合禁止声明：子集声明会让调度端误把残缺集合当完整批次，
+        # 比不声明更危险；已知 ID 仍继续逐个安全归档
+        summary["declare_ok"] = False
+        summary["declared"] = 0
+    if not collected:
+        print("[警告] 未找到 task_id，跳过归档")
+        return summary
+
+    _log("--- 归档任务到 US3 ---")
+    # missing 为空时一次性声明本批完整 task_id 集合（服务端凭完整集合区分
+    # 「首个子任务归档」与「整批交付」；无调度会话静默跳过视为已上报）
+    if not summary["missing"]:
+        try:
+            summary["declare_ok"] = bool(
+                scheduler_client.declare_batch_task_ids(collected))
+        except Exception as e:
+            summary["declare_ok"] = False
+            print(f"[警告] 批量归属上报失败（不阻断归档）: {e}")
+        summary["declared"] = len(collected) if summary["declare_ok"] else 0
+
+    try:
+        client = RemoteScriptClient(server_url)
+    except Exception as e:
+        print(f"[警告] 归档请求失败：{e}")
+        print("服务端本地文件已保留，不影响已下载的翻译结果。")
+        summary["failed"].extend(collected)
+        return summary
+
+    # 每个不同 task_id 各归档一次；单个失败记录后继续下一个，不漏后续
+    for task_id in collected:
+        try:
+            _log(f"正在归档历史任务 (task_id={task_id})...")
+            result = client.archive_task(task_id)
+            if not isinstance(result, dict):
+                result = {}
+            status = result.get("status", "unknown")
+            if status == "archived":
+                uploaded = result.get("uploaded", 0)
+                skipped = result.get("skipped", 0)
+                _log(f"归档完成（task_id={task_id}）：上传 {uploaded} 个文件，"
+                     f"跳过 {skipped} 个已存在文件。")
+                _log("服务端本地文件已清理。")
+                summary["archived"].append(task_id)
+            elif status == "failed":
+                error_msg = result.get("error", "未知错误")
+                print(f"[警告] 归档失败（task_id={task_id}）：{error_msg}")
+                print("服务端本地文件已保留，后续可手动重试归档。")
+                summary["failed"].append(task_id)
+            else:
+                _log(f"归档结果（task_id={task_id}）：{status}")
+                summary["failed"].append(task_id)
+        except Exception as e:
+            print(f"[警告] 归档请求失败（task_id={task_id}）：{e}")
+            print("服务端本地文件已保留，不影响已下载的翻译结果。")
+            summary["failed"].append(task_id)
+    return summary
 
 
 def _should_delete_translated_video(detail: dict | None,
@@ -3877,7 +3961,7 @@ def process_video_pipeline(
         # video_translate.py 在视频合并后自行归档，audio_translate 不自动归档
         audio_argv.append("--no-archive")
 
-        _log(f"调用 audio_translate.py (server={server_url})...")
+        _log(f"调用 audio_translate.py 执行翻译管线...")
         # 临时替换 sys.argv 以直接调用 audio_translate.main()
         original_argv = sys.argv
         sys.argv = ["audio_translate.py"] + audio_argv
@@ -4049,11 +4133,39 @@ def process_video_pipeline(
             _log(f"Step 3.5 完成，耗时 "
                  f"{_format_duration(time.perf_counter() - step_start)}")
 
-    # 所有视频合并完成后，归档服务端任务到 US3
+    # 交付确认（调度器）：整批最终交付成功且批次声明已上报才确认——归档
+    # 存在部分失败、缺 task_id 或声明未上报时服务端持久副本不完整，不得
+    # 误确认（任务状态以服务端为准）；-k 调试模式有意保留服务端文件，
+    # 同样跳过确认并如实提示。
+    _archive_ok = True
     if not keep_server_files:
-        _archive_task_after_pipeline(video_data, server_url, task_id_dir=task_id_dir)
+        _archive_result = _archive_task_after_pipeline(
+            video_data, server_url, task_id_dir=task_id_dir)
+        _archived_n = len(_archive_result["archived"])
+        _total_n = _archived_n + len(_archive_result["failed"])
+        if _archive_result["failed"]:
+            print(f"[说明] 存在归档失败的视频（{_archived_n}/{_total_n} 成功），"
+                  f"交付确认未执行，任务状态以服务端为准。")
+        if _archive_result["missing"]:
+            print("[说明] 以下视频缺少 .vt_task_id，交付确认未执行，任务状态以服务端为准：")
+            for _video_path in _archive_result["missing"]:
+                print(f"  - {_video_path}")
+        if (not _archive_result.get("declare_ok", True)
+                and not _archive_result["missing"]):
+            print("[说明] 批次声明未上报，交付确认未执行，任务状态以服务端为准。")
+        _archive_ok = (not _archive_result["failed"]
+                       and not _archive_result["missing"]
+                       and _archive_result.get("declare_ok", True)
+                       and bool(_archive_result["archived"]))
     else:
         _log("[调试模式] 保留服务端任务文件，跳过归档。")
+        _archive_ok = False
+        print("[说明] -k 调试模式：服务端文件保留，交付确认未执行，任务状态以服务端为准。")
+    if _archive_ok:
+        try:
+            scheduler_client.confirm_active_delivery()
+        except Exception as e:
+            print(f"[警告] 交付确认失败（不影响已交付成片）: {e}")
 
     _log(f"流水线总耗时: {_format_duration(time.perf_counter() - pipeline_start)}")
 
@@ -4226,22 +4338,32 @@ def main():
         print('解决方法：将每个视频拷贝到新的独立目录下再执行。')
         sys.exit(1)
 
-    # 解析服务端地址：--local 直连本机（调试用），默认走云端调度器自动分配
-    try:
-        server_url = resolve_server(local=args.local)
-    except (ConnectionError, RuntimeError) as e:
-        print(f"[错误] {e}")
-        sys.exit(1)
-
-    # 分配成功后给出带 client key 的监控面板地址（只看自己的任务与节点状态）。
-    # key 由 remote_client.get_client_key() 解析（环境变量 VT_CLIENT_KEY > 本地
-    # 持久化 > 首次生成），与随后上传/run 携带的是同一个 key。
-    # --local 直连不经调度器，无监控面板，跳过。
-    if not args.local:
-        from remote_client import DEFAULT_SCHEDULER_URL, get_client_key
-        _client_key = get_client_key()
-        print(f"监控面板: {DEFAULT_SCHEDULER_URL.rstrip('/')}/dashboard?key={_client_key}"
-              f"（本任务实时状态与历史）")
+    # 解析服务端地址：--local 直连本机（调试用，不经调度器不计费）；
+    # 云端走调度器任务流程：先登记任务（幂等键持久化于排序后首个输入目录
+    # .vt_job.json，与 .vt_task_id 同目录约定），再排队分配节点
+    if args.local:
+        server_url = resolve_server(local=True)
+    else:
+        # 多输入续跑不受参数顺序影响（同批输入集合 → 同一状态目录）
+        _job_state_dir = Path(min(str(vp.resolve()) for vp in video_paths)).parent
+        if args.new_task:
+            # -n 新任务：入池前清上次提交键，强制登记新任务
+            scheduler_client.clear_submission_state(_job_state_dir)
+        try:
+            _session = scheduler_client.JobSession.ensure(
+                state_dir=_job_state_dir, input_files=video_paths,
+                force_new_key=args.edit_rerun,
+                source_language=args.source)
+            server_url = _session.worker_url
+        except scheduler_client.JobClosed as e:
+            print(str(e))
+            sys.exit(0)
+        except KeyboardInterrupt:
+            print("已退出排队/取消")
+            sys.exit(130)
+        except (ConnectionError, RuntimeError, FileNotFoundError, OSError) as e:
+            print(f"[错误] {e}")
+            sys.exit(1)
 
     try:
         process_video_pipeline(

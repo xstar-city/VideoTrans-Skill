@@ -57,6 +57,7 @@ from video_translate import (
     _speech_rate_preference_arg,
 )
 from remote_client import resolve_server
+import scheduler_client
 
 
 # ============================================================
@@ -402,13 +403,6 @@ def main():
         _log(f"[错误] 目录不存在: {root_dir}")
         sys.exit(1)
 
-    # 解析服务端地址：--local 直连本机（调试用），默认走云端调度器自动分配
-    try:
-        server_url = resolve_server(local=args.local)
-    except (ConnectionError, RuntimeError) as e:
-        _log(f"[错误] {e}")
-        sys.exit(1)
-
     # ── Step 1: 递归扫描目录，发现视频文件 ──────────────────
     step_start = perf_counter()
     _log(f"--- Step 1: 扫描目录 ---")
@@ -435,6 +429,29 @@ def main():
     _log(f"Step 2 完成，耗时 {_format_seconds(perf_counter() - step_start)}")
     step_start = perf_counter()
 
+    # 解析服务端地址：--local 直连本机（调试用）；云端走调度器任务流程
+    #（登记任务（幂等键持久化于根目录 .vt_job.json）→ 排队分配节点）
+    if args.local:
+        server_url = resolve_server(local=True)
+    else:
+        if args.new_task:
+            scheduler_client.clear_submission_state(root_dir)
+        try:
+            _session = scheduler_client.JobSession.ensure(
+                state_dir=root_dir, input_files=videos,
+                force_new_key=args.edit_rerun,
+                source_language=args.source)
+            server_url = _session.worker_url
+        except scheduler_client.JobClosed as e:
+            print(str(e))
+            sys.exit(0)
+        except KeyboardInterrupt:
+            print("已退出排队/取消")
+            sys.exit(130)
+        except (ConnectionError, RuntimeError, FileNotFoundError, OSError) as e:
+            _log(f"[错误] {e}")
+            sys.exit(1)
+
     # ── Step 3: 视频时长统计 ────────────────────────────────
     _log("--- Step 3: 视频时长统计 ---")
     total_duration = print_video_summary(videos)
@@ -447,7 +464,10 @@ def main():
 
     _log("--- Step 4: 启动批量视频翻译流水线 ---")
     _log(f"视频数: {len(videos)}, 目标语言: {', '.join(targets)}")
-    _log(f"服务端: {server_url}")
+    if args.local:
+        _log("服务端: 本机直连（--local 调试）")
+    else:
+        _log("服务端: 已通过调度器分配执行节点")
 
     batch_start_time = datetime.now()
     batch_start_counter = perf_counter()
