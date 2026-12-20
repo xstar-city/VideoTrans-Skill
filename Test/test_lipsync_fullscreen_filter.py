@@ -15,7 +15,7 @@
 - 过滤应用：_lipsync_analyze 部分过滤（spans 已滤 + 被剔 index 随
   prepared 下发）、真实路径 fail-open（缺尺寸窗保留）与全滤防御分支
   （失败登记 + 旧成片陈旧警示）。
-- 并集贯通（双开 --replace-sub）：含被剔驱动窗的容器整容器跳过（不发
+- 并集贯通（双开 --subtitle-mode replace/erase-replace）：含被剔驱动窗的容器整容器跳过（不发
   generate 请求、走兜底），仅 kept 窗容器照常请求生成。
 - 成片级覆盖记录判据（精确/并集内层/并集外层三闸统一）：mtime+分辨率+
   覆盖记录一致三条件齐全才跳过；basic(有剔)→normal→basic 双向切换一律
@@ -320,7 +320,7 @@ class TestParallelForwarding(unittest.TestCase):
                 burn_logo_fade=1.0, burn_logo_rest=2.0, burn_logo_pop=True,
                 task_id_dir=None, keep_server_files=False,
                 lipsync_clear_cache=False, lipsync_reanalyze=False,
-                replace_sub=False, fullscreen_filter=fullscreen_filter,
+                subtitle_mode=None, fullscreen_filter=fullscreen_filter,
                 use_gpu=False)
         return captured
 

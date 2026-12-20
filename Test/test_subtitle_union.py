@@ -18,11 +18,14 @@
   - `_subtitle_erase_all_done` 凭据七形态防御解析（全 done/部分 failed/
     顶层非对象/segments 非数组/条目缺 segment_id/缺 output/文件缺失）
   - `_subtitle_products_ready`（对账全 done+成片 fresh→True；含 failed→
-    False；产物缺失/陈旧→False）
+    False；产物缺失/陈旧→False；replace 模式 require_erase=False 不看擦除
+    凭据）
   - `_assemble_subtitle_video` / `_assemble_union_video` 原子落盘：mux 失败
     /验收失败不覆盖旧产物、临时件清理、成功才替换（ffmpeg/mux mock）
   - Step 3.5 基底帧率域闸：29.97 源 vs plan 30 → 基底回退压缩件+告警；
     压缩件缺失 → 跳过该视频；帧率匹配 → 保持原片基底（全程 mock）
+  - Step 3.5 入口闸：--subtitle-mode replace/erase-replace 进入字幕替换
+    阶段，recognize 只到 Step 2 不进入；三模式单开压缩失败均硬中断
 
 跑法：
     cd 对外客户端 && PYTHONIOENCODING=utf-8 \
@@ -639,17 +642,23 @@ class TestSubtitleProductsReady(unittest.TestCase):
         self.result.write_text(
             json.dumps({'segments': entries}), encoding='utf-8')
 
-    def _ready(self, frames=120):
+    def _ready(self, frames=120, **kwargs):
         info = {'width': 1280, 'height': 720, 'fps': 25.0,
                 'nb_frames': frames}
         with mock.patch.object(vt.lsu, 'probe_video_stream',
                                lambda path: dict(info)):
             return vt._subtitle_products_ready(
                 self.video, self.video, self.segments_dir, self.plan,
-                ['en'], (1280, 720), 120, None)
+                ['en'], (1280, 720), 120, None, **kwargs)
 
     def test_ready_true(self):
         self.assertTrue(self._ready())
+
+    def test_replace_mode_ignores_erase_credential(self):
+        """replace（require_erase=False）不看段级擦除凭据；erase-replace 仍要求。"""
+        self.result.unlink()  # 无擦除对账：erase-replace 判未就绪
+        self.assertFalse(self._ready())
+        self.assertTrue(self._ready(require_erase=False))
 
     def test_failed_credential_not_ready(self):
         self._write_result([{'segment_id': 'seg-001', 'state': 'failed',
@@ -949,7 +958,7 @@ class TestCredentialHygiene(unittest.TestCase):
 
 
 class TestSubtitleContractHardInterrupt(unittest.TestCase):
-    """2026-12-08 拍板：显式 --replace-sub 字幕链前置失约 = 硬中断不降级；
+    """2026-12-08 拍板：显式 --subtitle-mode 字幕链前置失约 = 硬中断不降级；
     零检出（内容事实）仍降级。共 14 例：
     - 预分析（C1/R3/R6①③）：客户端初始化失败、逐视频分析失败带底层详情、
       skipped 计划缺失补跑、skipped 陈旧计划补跑、skipped 计划+分析源双缺
@@ -1117,6 +1126,9 @@ class TestSubtitleContractHardInterrupt(unittest.TestCase):
             def upload(self, *a, **k):
                 raise ConnectionError('Errno 101 NameResolutionError')
 
+            def task_exists(self, task_id):
+                return True
+
         buf = io.StringIO()
         p1, p2, p3, p4 = self._patches(lambda url: FailingClient())
         with p1, p2, p3, p4, contextlib.redirect_stdout(buf):
@@ -1136,6 +1148,9 @@ class TestSubtitleContractHardInterrupt(unittest.TestCase):
             def upload(self, *a, **k):
                 calls.append(a)
                 raise ConnectionError('net down')
+
+            def task_exists(self, task_id):
+                return True
 
         # skipped 视频（无 video_data 上传件）；分析源用压缩件
         vt.build_compressed_upload_path(self.video).write_bytes(b'c')
@@ -1171,6 +1186,9 @@ class TestSubtitleContractHardInterrupt(unittest.TestCase):
                 calls.append(a)
                 raise ConnectionError('net down')
 
+            def task_exists(self, task_id):
+                return True
+
         buf = io.StringIO()
         p1, p2, p3, p4 = self._patches(lambda url: RecordingClient())
         with p1, p2, p3, p4, contextlib.redirect_stdout(buf):
@@ -1188,6 +1206,9 @@ class TestSubtitleContractHardInterrupt(unittest.TestCase):
         class RecordingClient:
             def upload(self, *a, **k):
                 calls.append(a)
+
+            def task_exists(self, task_id):
+                return True
 
         buf = io.StringIO()
         p1, p2, p3, p4 = self._patches(lambda url: RecordingClient())
@@ -1212,23 +1233,55 @@ class _TempVideoCaseMixin:
 
 
 class TestSubtitleCompressFailureInterrupt(_TempVideoCaseMixin, unittest.TestCase):
-    """--replace-sub 单开：字幕分析源压缩失败 = 前置失约 → 硬中断（不退回原片）。"""
+    """--subtitle-mode 任一模式非 --lipsync 形态：字幕分析源压缩失败 = 前置失约
+    → 硬中断（不退回原片）。"""
 
-    def test_single_replace_sub_compress_failure_raises(self):
+    def test_single_subtitle_mode_compress_failure_raises(self):
         def boom(src, out, **kw):
             raise RuntimeError('ffmpeg encode failed')
 
-        with mock.patch.object(vt, 'compress_video_for_upload', boom), \
+        for mode in ('replace', 'erase-replace', 'recognize'):
+            with self.subTest(mode=mode):
+                with mock.patch.object(vt, 'compress_video_for_upload', boom), \
+                        mock.patch.object(vt, 'detect_gpu_available',
+                                          lambda: False), \
+                        mock.patch.object(vt.lsu, 'probe_video_stream',
+                                          side_effect=RuntimeError('no probe')), \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    with self.assertRaises(vt.ClientFatalError) as cm:
+                        vt.process_video_pipeline(
+                            [self.video], ['en'], 'http://mock',
+                            stop_after_translation=True,
+                            subtitle_mode=mode)
+                self.assertEqual(cm.exception.code, 'E_SUBTITLE')
+                self.assertIn('压缩失败', cm.exception.message)
+
+
+class TestSubtitleModeStep35Entry(unittest.TestCase):
+    """Step 3.5 入口闸：仅 replace/erase-replace 进入；recognize 只到 Step 2。"""
+
+    def _calls_for(self, mode):
+        calls = []
+
+        def fake_stage(*args, **kwargs):
+            calls.append(kwargs)
+
+        with contextlib.redirect_stdout(io.StringIO()), \
                 mock.patch.object(vt, 'detect_gpu_available', lambda: False), \
-                mock.patch.object(vt.lsu, 'probe_video_stream',
-                                  side_effect=RuntimeError('no probe')), \
-                contextlib.redirect_stdout(io.StringIO()):
-            with self.assertRaises(vt.ClientFatalError) as cm:
-                vt.process_video_pipeline(
-                    [self.video], ['en'], 'http://mock',
-                    stop_after_translation=True, replace_sub=True)
-        self.assertEqual(cm.exception.code, 'E_SUBTITLE')
-        self.assertIn('压缩失败', cm.exception.message)
+                mock.patch.object(vt, '_run_subtitle_stage', fake_stage):
+            vt.process_video_pipeline(
+                [], ['en'], 'http://mock', subtitle_mode=mode)
+        return calls
+
+    def test_recognize_skips_step35(self):
+        self.assertEqual(self._calls_for('recognize'), [])
+
+    def test_replace_modes_enter_step35_with_mode(self):
+        for mode in ('replace', 'erase-replace'):
+            with self.subTest(mode=mode):
+                calls = self._calls_for(mode)
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(calls[0].get('subtitle_mode'), mode)
 
 
 class TestEntryFatalErrorPrint(unittest.TestCase):
@@ -1248,7 +1301,8 @@ class TestEntryFatalErrorPrint(unittest.TestCase):
                     video = Path(tmp) / '1' / '1.mp4'
                     video.parent.mkdir()
                     video.write_bytes(b'x')
-                    with mock.patch.object(sys, 'argv', ['vt', str(video)]):
+                    with mock.patch.object(
+                            sys, 'argv', ['vt', str(video), '--local']):
                         vt.main()
         self.assertNotEqual(se.exception.code, 0)
         self.assertIn('>>> ERROR: E_SUBTITLE', buf.getvalue())
@@ -1294,7 +1348,7 @@ class TestEntryFatalErrorPrint(unittest.TestCase):
                     video = Path(tmp) / '1' / '1.mp4'
                     video.parent.mkdir()
                     video.write_bytes(b'x')
-                    with mock.patch.object(sys, 'argv', ['batch', tmp]):
+                    with mock.patch.object(sys, 'argv', ['batch', tmp, '--local']):
                         bvt.main()
         self.assertNotEqual(se.exception.code, 0)
         self.assertIn('>>> ERROR: E_SUBTITLE', buf.getvalue())

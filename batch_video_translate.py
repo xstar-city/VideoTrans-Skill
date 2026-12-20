@@ -55,6 +55,7 @@ from video_translate import (
     DEFAULT_MODELS,
     ClientFatalError,
     _speech_rate_preference_arg,
+    _SUBTITLE_MODE_CHOICES,
 )
 from remote_client import resolve_server
 import scheduler_client
@@ -307,8 +308,8 @@ def main():
                    help='ASR 说话人切分模式: basic=ASR 自带说话人切分, precise=二次精细说话人切分（默认）')
     p.add_argument('--enable-visual-diarization', '-vd', action=argparse.BooleanOptionalAction, default=False,
                    help='是否启用视觉辅助说话人切分（视觉 diarization）。默认关闭。'
-                        '默认（--no-replace-sub 且不开 --lipsync）本地抽 mp3 上传服务端（带宽友好）；'
-                        '开启时压缩视频后上传（--replace-sub 开启时 720p/25fps，'
+                        '默认（未指定 --subtitle-mode 且不开 --lipsync）本地抽 mp3 上传服务端（带宽友好）；'
+                        '开启时压缩视频后上传（--subtitle-mode 指定时 720p/25fps，'
                         '默认 480p/25fps），由服务端在 diarization 阶段结合人脸跟踪/嘴部运动等'
                         '视觉信号辅助说话人切分。最终合成视频仍使用本地高清原版。')
 
@@ -353,14 +354,16 @@ def main():
                         '避让选角、60s 循环与弹出动画规格不变；文件缺失直接报错。'
                         '仅 --burn-logo 开启时生效，详见 品牌水印logo说明.md。')
 
-    p.add_argument('--replace-sub', '-r', action=argparse.BooleanOptionalAction,
-                   default=False,
-                   help='替换原视频烧录字幕（默认关；--replace-sub 开启）：'
-                        '翻译前压缩上传做字幕分析拿源 SRT，翻译后擦除+客户端贴字')
+    p.add_argument('--subtitle-mode', choices=list(_SUBTITLE_MODE_CHOICES),
+                   default=None,
+                   help='字幕处理模式（默认不启用）: '
+                        'replace=翻译前做字幕分析拿源 SRT，翻译后直接贴译制字幕（不擦除原字幕）；'
+                        'erase-replace=翻译前做字幕分析拿源 SRT，翻译后擦除原字幕+贴译制字幕；'
+                        'recognize=只做字幕分析产出源 SRT 供 ASR 联合校准（不贴字、不擦除、不产出字幕成片）')
     p.add_argument('--lipsync', '-l', action='store_true',
                    help='翻译成片后追加口型对齐（上传压缩视频远程分析归属 → 逐驱动窗切高清片段远程生成 → '
                         '本地装配），输出 <原名>_translated_<语言>_lipsync.mp4，翻译成片不受影响。'
-                        '将自动上传压缩视频：--replace-sub 开启时压缩到 720p/25fps，'
+                        '将自动上传压缩视频：--subtitle-mode 指定时压缩到 720p/25fps，'
                         '默认 480p/25fps。'
                         '交付分辨率长边 ≤1920。视频分析不限时长（超长视频分析耗时约与视频等长）；'
                         '句级增量重跑，失败只警告并继续。默认关闭。')
@@ -376,7 +379,7 @@ def main():
                         '仅 --lipsync 开启时生效。')
     # 连接目标：--local 直连本机服务端（调试用）；默认走云端调度器自动分配
     p.add_argument('--local', action='store_true',
-                   help='连接本机服务端 http://localhost:8000（调试用）；'
+                   help='连接本机服务端 http://localhost:8000/video-translate（调试用）；'
                         '不指定则走云端调度器自动分配空闲节点')
     p.add_argument('--edit-rerun', '-e', action='store_true',
                    help='编辑重跑模式：检测本地编辑（改ASR/改翻译/替换合成音频/删语种/删mp3/删txt），'
@@ -498,7 +501,7 @@ def main():
             asr_reselect=args.asr_reselect,
             final_lufs=args.final_lufs,
             lipsync=args.lipsync,
-            replace_sub=args.replace_sub,
+            subtitle_mode=args.subtitle_mode,
             lipsync_clear_cache=args.lipsync_clear_cache,
             lipsync_reanalyze=args.lipsync_reanalyze,
             burn_logo=args.burn_logo,

@@ -2,22 +2,22 @@
 """编辑重跑（-e）上传名映射离线回归测试（自包含可直跑，全离线不跑 ffmpeg、不发网络请求）。
 
 缺陷背景（任务 f6a09b1e0463，2026-12-04 00:12）：
-  压缩视频上传形态下（-v / --lipsync / --replace-sub 任一开启），Step 2 会构建
+  压缩视频上传形态下（-v / --lipsync / --subtitle-mode 任一开启），Step 2 会构建
   upload_as_map {上传路径: 视频原名} 并透传 --upload-as。-e 分支只上传 mp3，
   映射随之把 -e 校验名错映射成视频原名（.mp4）——.mp4 不在服务端可见性白名单
-  内，-e 校验结构性失败。缺陷发生时（2026-12-04 拍板翻转前）basic 入口默认 --replace-sub 开启即落此形态；拍板后三入口 --replace-sub 均默认关，压缩上传形态仅在显式开启 --replace-sub 或开启 --lipsync/-v 时出现。
+  内，-e 校验结构性失败。缺陷发生时（2026-12-04 拍板翻转前）basic 入口默认 --replace-sub 开启即落此形态；拍板后三入口字幕参数均默认关（现为 --subtitle-mode 默认 None），压缩上传形态仅在显式开启 --subtitle-mode 或开启 --lipsync/-v 时出现。
 
 修复：--upload-as 构建条件改为 upload_compressed_video and not edit_rerun
 （-e 跳过上传，映射无意义），非 -e 路径的映射行为保持不变。
 
 覆盖：
-- -e + replace_sub=True（旧死锁条件）：audio_argv 不含 --upload-as，含
+- -e + subtitle_mode='erase-replace'（压缩上传形态）：audio_argv 不含 --upload-as，含
   --edit-rerun，上传输入为 mp3。
-- -e + replace_sub=False（音频形态）：同样不含 --upload-as。
-- 非 -e + replace_sub=True（离线打桩压缩）：audio_argv 仍含 --upload-as，
+- -e + subtitle_mode=None（音频形态）：同样不含 --upload-as。
+- 非 -e + subtitle_mode='erase-replace'（离线打桩压缩）：audio_argv 仍含 --upload-as，
   映射目标为视频原名，证明修复只作用于 -e。
-- basic 入口显式透传 replace_sub：kwargs 中必带该键（不依赖
-  process_video_pipeline 签名默认值），默认 False（2026-12-04 拍板翻转）、--replace-sub 为 True。
+- basic 入口显式透传 subtitle_mode：kwargs 中必带该键（不依赖
+  process_video_pipeline 签名默认值），默认 None、--subtitle-mode 指定模式原样透传。
 
 跑法：
     cd 对外客户端 && PYTHONIOENCODING=utf-8 \
@@ -95,17 +95,17 @@ class TestEditRerunUploadAs(_TempVideoCase):
         self.assertEqual(len(captured), 1, "应恰好调用一次 audio_translate.main")
         return captured[0]
 
-    def test_edit_rerun_with_replace_sub_omits_upload_as(self):
-        """旧死锁条件（-e + 压缩上传形态）下不再构建 --upload-as。"""
-        argv = self._run(replace_sub=True, edit_rerun=True)
+    def test_edit_rerun_with_subtitle_mode_omits_upload_as(self):
+        """-e + 压缩上传形态（subtitle_mode 指定）下不再构建 --upload-as。"""
+        argv = self._run(subtitle_mode="erase-replace", edit_rerun=True)
         self.assertIn("--edit-rerun", argv)
         self.assertNotIn("--upload-as", argv)
         # -e 只上传 mp3：首个位置参数是 mp3，不是视频原名
         self.assertEqual(argv[1], str(self.video.with_suffix(".mp3")))
 
     def test_edit_rerun_audio_form_also_omits_upload_as(self):
-        """-e + 音频形态（replace_sub=False）同样无 --upload-as。"""
-        argv = self._run(replace_sub=False, edit_rerun=True)
+        """-e + 音频形态（subtitle_mode=None）同样无 --upload-as。"""
+        argv = self._run(subtitle_mode=None, edit_rerun=True)
         self.assertNotIn("--upload-as", argv)
 
     def test_non_edit_rerun_keeps_upload_as_map(self):
@@ -121,7 +121,7 @@ class TestEditRerunUploadAs(_TempVideoCase):
                 mock.patch.object(
                     video_translate, "_subtitle_prepare_stage",
                     lambda *a, **k: {}):
-            argv = self._run(replace_sub=True, edit_rerun=False)
+            argv = self._run(subtitle_mode="erase-replace", edit_rerun=False)
 
         self.assertIn("--upload-as", argv)
         mapping = json.loads(argv[argv.index("--upload-as") + 1])
@@ -133,8 +133,8 @@ class TestEditRerunUploadAs(_TempVideoCase):
         self.assertEqual(mapping, {str(compressed): self.video.name})
 
 
-class TestBasicEntryReplaceSubExplicit(unittest.TestCase):
-    """basic 入口显式透传 replace_sub，不依赖共享签名的默认值。"""
+class TestBasicEntrySubtitleModeExplicit(unittest.TestCase):
+    """basic 入口显式透传 subtitle_mode，不依赖共享签名的默认值。"""
 
     def _invoke(self, flags: list[str]) -> dict:
         calls = []
@@ -160,23 +160,19 @@ class TestBasicEntryReplaceSubExplicit(unittest.TestCase):
         self.assertEqual(len(calls), 1, "basic 应恰好调用一次 process_video_pipeline")
         return calls[-1]
 
-    def test_replace_sub_forwarded_explicitly_false_by_default(self):
-        """默认：kwargs 含 replace_sub 且为 False（basic --replace-sub 默认关）。"""
+    def test_subtitle_mode_forwarded_none_by_default(self):
+        """默认：kwargs 含 subtitle_mode 且为 None（basic 字幕模式默认不启用）。"""
         kwargs = self._invoke([])
-        self.assertIn("replace_sub", kwargs)
-        self.assertIs(kwargs["replace_sub"], False)
+        self.assertIn("subtitle_mode", kwargs)
+        self.assertIsNone(kwargs["subtitle_mode"])
 
-    def test_replace_sub_forwarded_true_explicit(self):
-        """--replace-sub 显式开启：kwargs 含 replace_sub 且为 True。"""
-        kwargs = self._invoke(["--replace-sub"])
-        self.assertIn("replace_sub", kwargs)
-        self.assertIs(kwargs["replace_sub"], True)
-
-    def test_no_replace_sub_forwarded_false(self):
-        """--no-replace-sub：kwargs 含 replace_sub 且为 False。"""
-        kwargs = self._invoke(["--no-replace-sub"])
-        self.assertIn("replace_sub", kwargs)
-        self.assertIs(kwargs["replace_sub"], False)
+    def test_subtitle_mode_forwarded_explicit(self):
+        """--subtitle-mode 指定模式：kwargs 含 subtitle_mode 且原样透传。"""
+        for mode in ("replace", "erase-replace", "recognize"):
+            with self.subTest(mode=mode):
+                kwargs = self._invoke(["--subtitle-mode", mode])
+                self.assertIn("subtitle_mode", kwargs)
+                self.assertEqual(kwargs["subtitle_mode"], mode)
 
 
 if __name__ == "__main__":

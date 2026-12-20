@@ -111,7 +111,7 @@ class TestLipsyncParallelOrchestration(unittest.TestCase):
                 burn_logo_fade=1.0, burn_logo_rest=2.0, burn_logo_pop=True,
                 task_id_dir=None, keep_server_files=False,
                 lipsync_clear_cache=False, lipsync_reanalyze=False,
-                replace_sub=False, use_gpu=False)
+                subtitle_mode=None, use_gpu=False)
         return events, buf.getvalue()
 
     def test_generate_gated_after_analyze_and_burn_join(self):

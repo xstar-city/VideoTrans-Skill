@@ -6,7 +6,7 @@
 - 翻译模式：tts_aware（TTS 时长感知翻译，确保合成语音贴合原段时长）
 - 非语言人声/唱歌检测：关闭（单人场景默认不需要）
 - 口型对齐：默认关闭（`-l/--lipsync` 显式开启；开启时压缩视频上传随之发生，供远程归属分析）
-- 替换烧录字幕：默认关闭（--replace-sub 开启；默认不做字幕分析）
+- 字幕处理：默认关闭（--subtitle-mode 指定 replace/erase-replace/recognize 启用；默认不做字幕分析）
 
 视频画面/背景音轨保持原样，不做任何伸缩。
 
@@ -19,7 +19,7 @@
 
 与 video_translate.py 的区别在默认参数：ASR 模式 basic（ASR 自带说话人切分，不做二次精细
 切分）、非语言人声/唱歌检测关闭、残差噪音提取关闭；视觉 diarization 不提供开关（固定关闭）；
-口型对齐与替换烧录字幕均默认关闭（与完整版/批量一致），显式传 -l / -r 启用。
+口型对齐与字幕处理均默认关闭（与完整版/批量一致），显式传 -l / --subtitle-mode 启用。
 翻译模型列表（--translation-models）、降噪级别（--denoise）等常用参数可在命令行覆盖；未提供
 开关的高级参数（TTS 重试次数、语速偏好、审查链、ASR 候选重选等）沿用高级模式的默认值，
 可覆盖范围以 --help 为准。
@@ -40,6 +40,7 @@ from video_translate import (
     DEFAULT_MODELS,
     ClientFatalError,
     process_video_pipeline,
+    _SUBTITLE_MODE_CHOICES,
 )
 
 
@@ -62,8 +63,8 @@ def main():
                         '需要启用人声分离。默认关闭；传 --extract-residual-noise 开启。')
     # 连接目标：--local 直连本机服务端（调试用）；默认走云端调度器自动分配
     p.add_argument("--local", action="store_true",
-                   help="连接本机服务端 http://localhost:8000（调试用）；"
-                        "不指定则走云端调度器自动分配空闲节点")
+                   help="连接本机服务端 http://localhost:8000/video-translate（调试用）；"
+                        "不指定则报迁移指引（本入口调度对接未完成，云端暂用 video_translate.py）")
     # ── 可覆盖的预置参数 ──
     p.add_argument("--denoise", choices=["none", "normal", "aggressive"], default="aggressive", help="音频降噪类型，默认：aggressive")
     p.add_argument('--final-lufs', type=float, default=FINAL_AUDIO_LUFS,
@@ -89,14 +90,16 @@ def main():
                         '仅 --burn-logo 开启时生效，详见 品牌水印logo说明.md。')
     p.add_argument("--translation-models", default=",".join(DEFAULT_MODELS), help="翻译模型列表，以逗号分隔，按顺序依次尝试。同一模型可重复出现，重复=失败后用该模型再采样一次。默认使用与完整版相同的模型列表。")
     p.add_argument("--extra-translation-guideline", default=None, help="额外翻译指南文本文件路径")
-    p.add_argument('--replace-sub', '-r', action=argparse.BooleanOptionalAction,
-                   default=False,
-                   help='替换原视频烧录字幕（默认关；--replace-sub 开启）：'
-                        '翻译前压缩上传做字幕分析拿源 SRT，翻译后擦除+客户端贴字')
+    p.add_argument('--subtitle-mode', choices=list(_SUBTITLE_MODE_CHOICES),
+                   default=None,
+                   help='字幕处理模式（默认不启用）: '
+                        'replace=翻译前做字幕分析拿源 SRT，翻译后直接贴译制字幕（不擦除原字幕）；'
+                        'erase-replace=翻译前做字幕分析拿源 SRT，翻译后擦除原字幕+贴译制字幕；'
+                        'recognize=只做字幕分析产出源 SRT 供 ASR 联合校准（不贴字、不擦除、不产出字幕成片）')
     p.add_argument('--lipsync', '-l', action='store_true',
                    help='翻译成片后追加口型对齐（上传压缩视频远程分析归属 → 逐驱动窗切高清片段远程生成 → '
                         '本地装配），输出 <原名>_translated_<语言>_lipsync.mp4，翻译成片不受影响。'
-                        '将自动上传压缩视频：--replace-sub 开启时压缩到 720p/25fps，'
+                        '将自动上传压缩视频：--subtitle-mode 指定时压缩到 720p/25fps，'
                         '默认 480p/25fps。'
                         '交付分辨率长边 ≤1920。视频分析不限时长（超长视频分析耗时约与视频等长）；'
                         '句级增量重跑，失败只警告并继续。默认关闭。')
@@ -177,7 +180,7 @@ def main():
             keep_server_files=args.keep_server_files,
             final_lufs=args.final_lufs,
             lipsync=args.lipsync,
-            replace_sub=args.replace_sub,
+            subtitle_mode=args.subtitle_mode,
             lipsync_clear_cache=args.lipsync_clear_cache,
             lipsync_reanalyze=args.lipsync_reanalyze,
             burn_logo=args.burn_logo,
