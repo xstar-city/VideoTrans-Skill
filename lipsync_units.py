@@ -33,7 +33,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
+import statistics
 import subprocess
 from datetime import datetime
 from pathlib import Path
@@ -378,11 +380,14 @@ def delete_span_artifacts(segments_dir: Path, video_stem: str,
     return deleted
 
 
-def delete_all_span_artifacts(segments_dir: Path) -> tuple[list[Path], list[Path]]:
+def delete_all_span_artifacts(segments_dir: Path, *,
+                              coverage_sidecars=None) -> tuple[list[Path], list[Path]]:
     """全量作废：删全部 HD 切片与各语言口型片段及报告（plan 重分析后调用）。
 
     plan 重分析后 span 序号全部重派生，旧切片/片段与新 plan 无对应关系，
-    一并删除；plan 与 sidecar 本体保留。
+    一并删除；plan 与 sidecar 本体保留。coverage_sidecars = 成片覆盖记录
+    sidecar 路径列表（成片同目录，不在 segments 内，由调用方传入）——
+    计划失效全删语义随批删除，容错同款。
     逐文件容错（Windows 文件占用等不中断）：返回 (已删除, 未删净)——
     未删净时调用方不得落新 plan/meta，否则下轮幂等会静默复用错位旧片段，
     须重删干净后再存档。
@@ -393,13 +398,23 @@ def delete_all_span_artifacts(segments_dir: Path) -> tuple[list[Path], list[Path
     ldir = lipsync_dir(segments_dir)
     if ldir.is_dir():
         for f in sorted(ldir.iterdir()):
-            if f.is_file() and re.search(r'_span\d{2,}_hd\.mp4$', f.name):
+            # 同时匹配 tpad 补帧失败残留的 <...>_hd.patched.mp4 半成品
+            if f.is_file() and re.search(r'_span\d{2,}_hd(\.patched)?\.mp4$', f.name):
                 try:
                     f.unlink()
                 except OSError:
                     undeleted.append(f)
                 else:
                     deleted.append(f)
+    for f in (coverage_sidecars or []):
+        f = Path(f)
+        if f.is_file():
+            try:
+                f.unlink()
+            except OSError:
+                undeleted.append(f)
+            else:
+                deleted.append(f)
     for ld in _iter_lang_lipsync_dirs(segments_dir):
         for f in sorted(ld.iterdir()):
             if f.is_file() and _SPAN_ARTIFACT_RE.search(f.name):
@@ -856,10 +871,181 @@ def delete_lipsync_products(video_path: Path, target_codes: list[str],
     return deleted
 
 
+# ============================================================
+# 成片覆盖记录 sidecar（成片级新鲜度跳过的第三判据，宪法原则 15 同源）
+# ============================================================
+
+def assembly_coverage_path(out_video: Path) -> Path:
+    """成片覆盖记录 sidecar 路径：与成片同目录同名 + `_lipsync_coverage.json`。"""
+    return out_video.with_name(out_video.stem + '_lipsync_coverage.json')
+
+
+def write_assembly_coverage(out_video: Path, covered_domains) -> None:
+    """装配成功后存档覆盖记录（本次装配实际覆盖的帧域 [(f0, f1), ...]）。
+
+    排序后写 `{"covered": [[f0, f1], ...]}`；原子落盘（临时件 + replace，
+    失败留旧记录——旧记录至多导致下轮多一次重装，不致错跳）。
+    """
+    record_file = assembly_coverage_path(out_video)
+    payload = {'covered': sorted([int(a), int(b)]
+                                 for a, b in covered_domains or [])}
+    record_file.parent.mkdir(parents=True, exist_ok=True)
+    part = record_file.with_name(record_file.name + '.part')
+    try:
+        part.write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2),
+            encoding='utf-8')
+        part.replace(record_file)
+    finally:
+        if part.exists():
+            try:
+                part.unlink()
+            except OSError:
+                pass
+
+
+def coverage_record_matches(out_video: Path, covered_domains) -> bool:
+    """成片覆盖记录与本次覆盖集是否一致（成片级新鲜度跳过的必要条件）。
+
+    记录存在且排序后帧域列表完全一致才算匹配；记录缺失、损坏或 IO 异常
+    一律按不匹配处理（宁重装不错跳：未记录当前判据的旧存档一律失效重跑，
+    旧版无记录产物自然重装一次）。
+    """
+    try:
+        data = json.loads(
+            assembly_coverage_path(out_video).read_text(encoding='utf-8'))
+        recorded = sorted([int(a), int(b)] for a, b in data['covered'])
+    except Exception:
+        return False
+    current = sorted([int(a), int(b)] for a, b in covered_domains or [])
+    return recorded == current
+
+
+# ============================================================
+# Basic 全屏脸过滤判据（宪法原则 22，Basic 单人入口专用）
+# ============================================================
+
+# Basic 全屏脸过滤倍隙启用线（宪法原则 22）：span 脸尺寸排序后最大相邻
+# 倍隙（大/小）≥ 此值才认定「存在显著大小分簇」并启用过滤。
+FULLSCREEN_GAP_RATIO = 1.5
+
+
+def fullscreen_span_filter(plan, spans, target_wh):
+    """Basic 全屏脸过滤判据（宪法原则 22，细则见 口型对齐阶段/01-路线与入口.md）。
+
+    纯函数。返回 (line_px | None, sizes)：
+      line_px = 过滤线（生成分辨率像素）；None = 未启用（无显著倍隙或数据缺失）
+      sizes   = {span_index: 驱动脸长边 P50（生成分辨率 px）}
+
+    判定口径：
+    - span 驱动身份 = plan["pass_plans"] 经 span["pass_refs"] 的趟号取 persons；
+    - 该身份轨迹（plan["tracks"] 按 person_id）在 span 帧域 [f0, f1] 内的框
+      长边 max(w,h)，先取 P50；倍隙判定用分析分辨率原始值（尺度不变），
+      按 target_wh[1] / plan["analysis"]["height"] 的换算仅作用于返回值；
+      多身份取各身份 P50 最大值；
+    - 全部 span 尺寸升序，找最大相邻倍隙；倍隙 ≥ FULLSCREEN_GAP_RATIO 才
+      启用，线 = 隙两侧值的几何中点 sqrt(小×大)。
+    - 容错（fail-open）：plan 缺 analysis 高度、tracks/pass_plans 缺失、span
+      无驱动身份或无帧域内框 → 该 span 无尺寸值，不参与找线，且**不被过滤**
+      （照常生成）；整体数据缺失则直接返回 (None, {})。
+    """
+    analysis = plan.get("analysis") if isinstance(plan, dict) else None
+    ana_h = analysis.get("height") if isinstance(analysis, dict) else None
+    tracks = plan.get("tracks") if isinstance(plan, dict) else None
+    pass_plans = plan.get("pass_plans") if isinstance(plan, dict) else None
+    if not isinstance(ana_h, (int, float)) or ana_h <= 0:
+        return None, {}
+    if not isinstance(tracks, list) or not isinstance(pass_plans, list):
+        return None, {}
+    if not target_wh or not target_wh[1]:
+        return None, {}
+    scale = target_wh[1] / ana_h
+
+    # 身份 → [(frames, bboxes), ...]：frames 与 bboxes 等长按位对齐，
+    # 缺失或长度不符的轨迹整体弃用（不猜对位）
+    by_person: dict = {}
+    for tr in tracks:
+        if not isinstance(tr, dict):
+            continue
+        pid = tr.get("person_id")
+        frames = tr.get("frames")
+        bboxes = tr.get("bboxes")
+        if pid is None or not isinstance(frames, list) \
+                or not isinstance(bboxes, list) or len(frames) != len(bboxes):
+            continue
+        by_person.setdefault(pid, []).append((frames, bboxes))
+
+    sizes: dict = {}
+    for span in spans:
+        if not isinstance(span, dict):
+            continue
+        idx = span.get("index")
+        f0 = span.get("f0")
+        f1 = span.get("f1")
+        if not isinstance(idx, int) \
+                or not isinstance(f0, (int, float)) \
+                or not isinstance(f1, (int, float)):
+            continue
+        persons: set = set()
+        for ref in span.get("pass_refs") or []:
+            if not isinstance(ref, (list, tuple)) or not ref:
+                continue
+            pi = ref[0]
+            if not isinstance(pi, int) or not 0 <= pi < len(pass_plans):
+                continue
+            pp = pass_plans[pi]
+            if isinstance(pp, dict):
+                persons.update(
+                    p for p in (pp.get("persons") or []) if p is not None)
+        if not persons:
+            continue
+        p50s = []
+        for pid in persons:
+            longs = []
+            for frames, bboxes in by_person.get(pid, ()):
+                for fr, bb in zip(frames, bboxes):
+                    if not isinstance(fr, (int, float)) or not f0 <= fr <= f1:
+                        continue
+                    if not isinstance(bb, (list, tuple)) or len(bb) < 4:
+                        continue
+                    try:
+                        w = bb[2] - bb[0]
+                        h = bb[3] - bb[1]
+                    except TypeError:
+                        continue
+                    if w > 0 and h > 0:
+                        longs.append(max(w, h))
+            if longs:
+                p50s.append(statistics.median(longs))
+        if p50s:
+            sizes[idx] = max(p50s)
+
+    # 尺度不变：倍隙判定用分析分辨率原始值（统一缩放不改变分簇判定），
+    # target/analysis 换算仅作用于返回值（line_px 与 sizes 均为生成分辨率 px）
+    scaled_sizes = {idx: v * scale for idx, v in sizes.items()}
+    if len(sizes) < 2:
+        # 不足两个尺寸值无「相邻倍隙」可言：不启用（无尺寸的 span 已不在
+        # sizes，调用方按 fail-open 照常生成）
+        return None, scaled_sizes
+    ordered = sorted(sizes.values())
+    gap_ratio = 1.0
+    gap_lo = gap_hi = None
+    for lo, hi in zip(ordered, ordered[1:]):
+        if lo <= 0:
+            continue
+        ratio = hi / lo
+        if ratio > gap_ratio:
+            gap_ratio = ratio
+            gap_lo, gap_hi = lo, hi
+    if gap_lo is None or gap_ratio < FULLSCREEN_GAP_RATIO:
+        return None, scaled_sizes
+    return ((gap_lo * gap_hi) ** 0.5) * scale, scaled_sizes
+
+
 __all__ = [
     'LIPSYNC_DIRNAME', 'PLAN_FILENAME', 'PLAN_REPORT_FILENAME',
     'PLAN_META_FILENAME', 'LIPSYNC_ANALYZER_VERSION', 'WORK_FPS',
-    'LIPSYNC_MAX_LONG_EDGE',
+    'LIPSYNC_MAX_LONG_EDGE', 'FULLSCREEN_GAP_RATIO',
     'parse_asr_windows', 'asr_windows_fingerprint', 'build_manifest_entries',
     'compute_file_md5',
     'load_plan', 'load_plan_meta', 'write_plan_meta', 'plan_staleness_reason',
@@ -872,4 +1058,7 @@ __all__ = [
     'build_assembly_logo_chain', 'build_cover_pieces', 'build_concat_filter',
     'assemble_lipsync_video',
     'delete_lipsync_products',
+    'assembly_coverage_path', 'write_assembly_coverage',
+    'coverage_record_matches',
+    'fullscreen_span_filter',
 ]

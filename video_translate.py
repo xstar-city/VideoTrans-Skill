@@ -532,8 +532,13 @@ def _lipsync_prepare_plan(client, task_id: str, dest_dir: str,
     # 先删旧 span 产物、全部删净才落新 plan/meta（顺序不能倒置）：任一
     # 删除失败按分析失败上抛、meta 不落——本地仍保持旧 plan + 旧 sidecar，
     # 原始失效原因继续成立，下轮自动重删重分析，杜绝「plan/meta 已更新而
-    # 旧片段残留」被片段级幂等静默复用错位旧片段
-    deleted, undeleted = lsu.delete_all_span_artifacts(segments_dir)
+    # 旧片段残留」被片段级幂等静默复用错位旧片段。成片覆盖记录 sidecar
+    # 随批作废（计划失效全删语义，01/02；glob 视频目录全语言存量记录，
+    # 不限本次 target_codes——历史语言成片同样不得带旧覆盖记录复用）
+    coverage_sidecars = sorted(
+        video_path.parent.glob("*_lipsync_coverage.json"))
+    deleted, undeleted = lsu.delete_all_span_artifacts(
+        segments_dir, coverage_sidecars=coverage_sidecars)
     if deleted:
         print(f"  旧口型切片/片段已作废 {len(deleted)} 个（plan 重分析，span 重派生）")
     if undeleted:
@@ -716,11 +721,15 @@ def _lipsync_process_language(client, task_id: str, dest_dir: str,
                               logo_hold: float, logo_fade: float,
                               logo_rest: float, logo_pop: bool,
                               keep_server_files: bool,
-                              use_gpu: bool) -> tuple[int, int, int]:
+                              use_gpu: bool,
+                              fullscreen_dropped: list | None = None
+                              ) -> tuple[int, int, int]:
     """4b 逐 span 生成 + 4c 装配，返回 (生成数, 幂等跳过数, 失败数)。
 
     失败 span 重试一次后仍失败 → 该 span 保留原画面（装配按未覆盖区处理）；
-    Ctrl+C 原样上抛。
+    Ctrl+C 原样上抛。fullscreen_dropped 非 None（Basic 全屏过滤剔了窗，
+    宪法原则 22）→ 成片级装配新鲜度复用旁路，按当前驱动窗强制重装
+    （生成级切片/片段幂等不受影响）。
     """
     lang_segments = segments_dir / lang_dir_name
     gen = skipped_n = failed_n = 0
@@ -883,7 +892,10 @@ def _lipsync_process_language(client, task_id: str, dest_dir: str,
             pass
 
     # ── 4c 装配（客户端装配，音轨永不拼接）─────────
-    if not covered:
+    # 空覆盖边界：全屏过滤剔窗后全部驱动窗生成失败时照常装配（零口型片段
+    # = 全片原画面基底 + 配音整轨，原则 18 无产物兜底同语义）并落空覆盖
+    # 记录；与过滤无关的空覆盖维持既有「跳过装配保留旧产物」行为。
+    if not covered and not fullscreen_dropped:
         if failed_n:
             print(f"[警告] 全部口型片段生成失败，跳过装配（保留旧产物/原画面）")
         return gen, skipped_n, failed_n
@@ -893,11 +905,18 @@ def _lipsync_process_language(client, task_id: str, dest_dir: str,
         print("[警告] plan 缺少总帧数（analysis.n_total_frames），跳过装配")
         return gen, skipped_n, failed_n
 
-    # 装配幂等：产物新于 plan + 全部片段 + final.mp3 + 原视频
-    # （+ logo 资产文件）且分辨率 == 交付分辨率即跳过
+    span_clips = [c for _, c in covered]
+    span_frames = [(s["f0"], s["f1"]) for s, _ in covered]
+    if not covered:
+        print(f"  [警告] 全屏过滤后无可用口型片段，按纯原画面装配: "
+              f"{lipsync_out.name}")
+
+    # 装配幂等：产物新于 plan + 全部片段 + final.mp3 + 原视频（+ logo 资产
+    # 文件）且分辨率 == 交付分辨率且覆盖记录与本次覆盖集一致才跳过（原则
+    # 15 同源：覆盖记录缺失或不一致一律重装，旧版无记录产物自然重装一次）
     if lipsync_out.exists():
         ref_files = [lsu.plan_path(segments_dir), video_path, final_audio,
-                     logo_png] + [c for _, c in covered]
+                     logo_png] + span_clips
         ref_files = [f for f in ref_files if f is not None and f.exists()]
         if lipsync_out.stat().st_mtime > max(
                 f.stat().st_mtime for f in ref_files):
@@ -907,14 +926,20 @@ def _lipsync_process_language(client, task_id: str, dest_dir: str,
             except Exception:
                 dims_ok = False  # 探测失败视同不符重装配
             if dims_ok:
-                print(f"  装配产物已新于全部输入且分辨率一致，跳过: "
+                if lsu.coverage_record_matches(lipsync_out, span_frames):
+                    print(f"  装配产物已新于全部输入且分辨率一致，跳过: "
+                          f"{lipsync_out.name}")
+                    return gen, skipped_n, failed_n
+                if fullscreen_dropped:
+                    print(f"  [提示] 全屏过滤使覆盖范围变化，成片按当前驱动窗"
+                          f"强制重装: {lipsync_out.name}")
+                else:
+                    print(f"  [提示] 成片覆盖记录缺失或不一致，重装: "
+                          f"{lipsync_out.name}")
+            else:
+                print(f"  [提示] 装配产物分辨率与交付分辨率不符，重新装配: "
                       f"{lipsync_out.name}")
-                return gen, skipped_n, failed_n
-            print(f"  [提示] 装配产物分辨率与交付分辨率不符，重新装配: "
-                  f"{lipsync_out.name}")
 
-    span_clips = [c for _, c in covered]
-    span_frames = [(s["f0"], s["f1"]) for s, _ in covered]
     for attempt in (1, 2):  # 装配失败重试一次，仍失败保留旧产物
         print(f"  装配口型成片: {lipsync_out.name}"
               f"（{len(span_clips)}/{len(spans)} span 覆盖，单次 ffmpeg）...")
@@ -927,6 +952,10 @@ def _lipsync_process_language(client, task_id: str, dest_dir: str,
             use_gpu=use_gpu)
         if reason is None:
             print(f"  口型成片已保存: {lipsync_out}")
+            try:
+                lsu.write_assembly_coverage(lipsync_out, span_frames)
+            except Exception as e:
+                print(f"  [警告] 覆盖记录落盘失败（下轮将重装）: {e}")
             return gen, skipped_n, failed_n
         print(f"  [装配失败·第 {attempt} 次] {reason}")
     print(f"[警告] 装配两次失败，保留旧产物: {lipsync_out.name}")
@@ -1030,19 +1059,34 @@ def _union_erase_all_done(segments_dir: Path, video_stem: str) -> bool:
 
 
 def _union_products_ready(video_path: Path, segments_dir: Path, plan: dict,
-                          target_codes: list[str],
+                          spans: list[dict], target_codes: list[str],
                           target_wh: tuple[int, int],
                           logo_png: Path | None) -> bool:
     """全部目标语言的并集成片是否已就绪（免重复切容器/擦除/生成）。
 
     判定：该语言翻译成片存在且并集成片存在、mtime 新于计划/字幕计划/
     风格元数据/渲染就绪 SRT/原片/final.mp3/logo 与现存容器、分辨率与总
-    帧数符合交付口径，且上次容器级擦除全部成功（擦除结果凭据，防「某
-    容器擦除失败 → 这次成功」被 mtime 闸误判已就绪永远跳过）。翻译成片
-    缺失的语言本次无工作，不计为「未就绪」。
+    帧数符合交付口径、覆盖记录与预期覆盖一致，且上次容器级擦除全部成功
+    （擦除结果凭据，防「某容器擦除失败 → 这次成功」被 mtime 闸误判已就
+    绪永远跳过）。预期覆盖 = 字幕段 ∪ 当前驱动窗推导的全部并集分量帧域
+    （compute_union_components 纯本地计算，不先走 _union_prepare 的切容
+    器/上传/擦除重活）；覆盖记录缺失或不一致（Basic 全屏过滤剔窗、旧版
+    无记录产物等覆盖变化场景）一律视为未就绪，宁重算不错跳（原则 15 同
+    源）。翻译成片缺失的语言本次无工作，不计为「未就绪」。
     """
     n_total = (plan.get('analysis') or {}).get('n_total_frames')
     if not isinstance(n_total, int) or n_total <= 0:
+        return False
+    # 预期覆盖推导失败（sub_plan 缺失/零检出/帧域闸异常等）不在此裁决：
+    # 返回 False 交 _union_prepare 走既有退化/失约路径
+    try:
+        sub_plan, _err = subu.load_subtitle_plan(subu.plan_path(segments_dir))
+        if not (sub_plan.get('segments') or []):
+            return False
+        expected = sorted(
+            [int(c['f0']), int(c['f1'])]
+            for c in subu.compute_union_components(sub_plan, spans, n_total))
+    except Exception:
         return False
     erase_done = _union_erase_all_done(segments_dir, video_path.stem)
     if not erase_done:
@@ -1087,6 +1131,9 @@ def _union_products_ready(video_path: Path, segments_dir: Path, plan: dict,
             continue
         if (info['width'], info['height']) != target_wh or \
                 abs(frames - n_total) > 1:
+            any_work = True
+            continue
+        if not lsu.coverage_record_matches(product, expected):
             any_work = True
     return not any_work
 
@@ -1519,14 +1566,18 @@ def _lipsync_process_language_union(
         final_audio: Path, *, target_wh: tuple[int, int],
         logo_png: Path | None, logo_corner: str, logo_hold: float,
         logo_fade: float, logo_rest: float, logo_pop: bool,
-        keep_server_files: bool, use_gpu: bool) -> tuple[int, int, int]:
+        keep_server_files: bool, use_gpu: bool,
+        fullscreen_dropped: list | None = None) -> tuple[int, int, int]:
     """双开 4b/4c：逐容器逐语言生成口型版容器 + 三段式装配。
 
-    返回 (生成数, 跳过数, 失败数)。跳过 = 幂等复用 + 无驱动窗容器（后者
-    不调 TBDub，装配同失败降级回退已擦除容器）。整容器生成失败 → 装配
-    基底回退已擦除容器（宪法原则 18 无产物兜底）；擦除产物也无 → 原片
-    基底（未覆盖处理）并计入失败表。口型版容器幂等复用另需生成输入类别
-    凭据（segments/<lang>/lipsync/union-inputs.json）与本次一致。
+    返回 (生成数, 跳过数, 失败数)。跳过 = 幂等复用 + 无驱动窗容器 + 含被
+    全屏过滤剔除驱动窗的容器（后两者不调 TBDub，装配同失败降级回退已擦
+    除容器）。整容器生成失败 → 装配基底回退已擦除容器（宪法原则 18 无产
+    物兜底）；擦除产物也无 → 原片基底（未覆盖处理）并计入失败表。口型版
+    容器幂等复用另需生成输入类别凭据（segments/<lang>/lipsync/
+    union-inputs.json）与本次一致。fullscreen_dropped 非 None（Basic 全屏
+    过滤剔了窗，宪法原则 22）→ 含被剔窗的容器整容器跳过生成（服务端从
+    原始计划选窗会把被剔窗重新送进生成；同容器大脸窗一并降级，可接受）。
     """
     lang_segments = segments_dir / lang_dir_name
     plan_file = lsu.plan_path(segments_dir)
@@ -1599,6 +1650,25 @@ def _lipsync_process_language_union(
             else:
                 print(f"  容器 {name} 无驱动窗且无可用擦除产物，跳过口型生成"
                       f"（装配保留原画面）")
+            continue
+
+        # Basic 全屏过滤联动（宪法原则 22）：容器含被全屏过滤剔除的驱动窗
+        # → 整容器跳过生成（服务端 generate_container 从原始计划选窗，被剔
+        # 窗会绕过过滤重新进生成）。同容器内的大脸窗一并跳过，属可接受降
+        # 级；装配基底同无驱动窗分支（擦除基底/原画面），复用判定之前拦截
+        # （旧口型版容器可能含被剔窗口型，不得复用）。
+        if fullscreen_dropped and driving_spans and any(
+                s["index"] in fullscreen_dropped for s in driving_spans):
+            dropped_n = sum(1 for s in driving_spans
+                            if s["index"] in fullscreen_dropped)
+            skipped_n += 1
+            name = containers[idx].name
+            print(f"  [警告] 容器 {name} 含 {dropped_n} 个被全屏过滤剔除的"
+                  f"驱动窗，整容器跳过口型生成（装配保留原画面/擦除基底）")
+            fallback = _union_fallback_erased_base(
+                client, task_id, segments_dir, ctx, idx, comp)
+            if fallback is not None:
+                covered.append((comp, fallback))
             continue
 
         # 本次生成输入类别：擦除成功容器 → "erased"，否则原容器 → "original"
@@ -1739,15 +1809,23 @@ def _lipsync_process_language_union(
             print(f"  [降级] 容器 {containers[idx].name} 生成失败，"
                   f"装配基底回退已擦除容器 {fallback.name}")
 
-    if not covered:
+    # 空覆盖边界：全屏过滤剔窗后全部分量无可用口型容器时照常装配（零口型
+    # 容器 = 全片原画面基底，原则 18 同语义）并落空覆盖记录；与过滤无关
+    # 的空覆盖维持既有「跳过装配保留旧产物」行为。
+    if not covered and not fullscreen_dropped:
         if failed_n:
             print("[警告] 全部分量均无可用口型容器，跳过装配（保留旧产物/原画面）")
         return gen, skipped_n, failed_n
 
-    # 装配幂等：产物新于计划/字幕计划/风格元数据/渲染就绪 SRT/原片/
-    # final.mp3/logo 与全部装配片段，且分辨率 == 交付分辨率即跳过
     covered_clips = [c for _, c in covered]
     covered_frames = [(comp['f0'], comp['f1']) for comp, _ in covered]
+    if not covered:
+        print(f"  [警告] 全屏过滤后无可用口型容器，按纯原画面装配: "
+              f"{lipsync_out.name}")
+
+    # 装配幂等：产物新于计划/字幕计划/风格元数据/渲染就绪 SRT/原片/
+    # final.mp3/logo 与全部装配片段，且分辨率 == 交付分辨率且覆盖记录与
+    # 本次分量覆盖集一致才跳过（原则 15 同源：缺失或不一致一律重装）
     if lipsync_out.exists():
         refs = [plan_file, sub_plan_file, style_meta_src, render_ready_srt,
                 video_path, final_audio, logo_png] + covered_clips
@@ -1760,11 +1838,19 @@ def _lipsync_process_language_union(
             except Exception:
                 dims_ok = False
             if dims_ok:
-                print(f"  并集装配产物已新于全部输入且分辨率一致，跳过: "
+                if lsu.coverage_record_matches(lipsync_out, covered_frames):
+                    print(f"  并集装配产物已新于全部输入且分辨率一致，跳过: "
+                          f"{lipsync_out.name}")
+                    return gen, skipped_n, failed_n
+                if fullscreen_dropped:
+                    print(f"  [提示] 全屏过滤使覆盖范围变化，并集成片强制重装: "
+                          f"{lipsync_out.name}")
+                else:
+                    print(f"  [提示] 并集成片覆盖记录缺失或不一致，重装: "
+                          f"{lipsync_out.name}")
+            else:
+                print(f"  [提示] 并集装配产物分辨率与交付分辨率不符，重新装配: "
                       f"{lipsync_out.name}")
-                return gen, skipped_n, failed_n
-            print(f"  [提示] 并集装配产物分辨率与交付分辨率不符，重新装配: "
-                  f"{lipsync_out.name}")
 
     for attempt in (1, 2):
         print(f"  装配并集口型成片: {lipsync_out.name}"
@@ -1779,6 +1865,10 @@ def _lipsync_process_language_union(
             logo_pop=logo_pop)
         if reason is None:
             print(f"  并集口型成片已保存: {lipsync_out}")
+            try:
+                lsu.write_assembly_coverage(lipsync_out, covered_frames)
+            except Exception as e:
+                print(f"  [警告] 覆盖记录落盘失败（下轮将重装）: {e}")
             return gen, skipped_n, failed_n
         print(f"  [装配失败·第 {attempt} 次] {reason}")
     print(f"[警告] 并集装配两次失败，保留旧产物: {lipsync_out.name}")
@@ -1804,6 +1894,7 @@ def _lipsync_analyze(
     task_id_dir: Path | None = None,
     lipsync_reanalyze: bool = False,
     use_gpu: bool = False,
+    fullscreen_filter: bool = False,
 ) -> tuple[list[dict], list[tuple[str, str]], int]:
     """Step 4a：逐视频归属计划就绪（GPU 分析串行，语言无关）。
 
@@ -1815,6 +1906,8 @@ def _lipsync_analyze(
       failures / skipped = 4a 已处置的失败与跳过记录，供最终汇总合流。
     4a 逐视频失败一律「警告并继续」（RuntimeError 在此消化，不上抛）；
     ClientFatalError 不由本阶段产生；KeyboardInterrupt 原样上抛（取消链路）。
+    fullscreen_filter=True（Basic 单人入口，宪法原则 22）在计划就绪后按
+    脸尺寸倍隙自适应过滤显著偏小的驱动窗（lsu.fullscreen_span_filter）。
     """
     from audio_translate import _compute_dest_dir, _load_task_id
     from remote_client import RemoteScriptClient
@@ -1864,6 +1957,38 @@ def _lipsync_analyze(
             failures.append((label, f"prepare_plan: {e}"))
             continue
 
+        # Basic 全屏脸过滤（宪法原则 22）：生成前按驱动窗脸尺寸倍隙自适应
+        # 找线，显著小于线的窗不请求生成（装配保留原画面）；无尺寸值的窗
+        # fail-open 照常生成。全滤时按「口型阶段未执行」显式失败。
+        dropped_indices: set[int] | None = None
+        line_px: float | None = None
+        if fullscreen_filter and spans:
+            line_px, sizes = lsu.fullscreen_span_filter(plan, spans, target_wh)
+            if line_px is not None:
+                kept = [s for s in spans if sizes.get(s["index"], float("inf")) >= line_px]
+                n_drop = len(spans) - len(kept)
+                if kept and n_drop:
+                    dropped_indices = ({s["index"] for s in spans}
+                                       - {s["index"] for s in kept})
+                    spans = kept
+                    print(f"[警告] {label}: Basic 全屏过滤：{n_drop}/{len(spans) + n_drop} "
+                          f"个驱动窗脸尺寸显著偏小（线 {line_px:.0f}px），不请求口型生成"
+                          f"（装配保留原画面）")
+                elif not kept:
+                    print(f"[警告] {label}: 全部 {len(spans)} 个驱动窗未达全屏脸线"
+                          f"（{line_px:.0f}px），口型阶段未执行——翻译成片原样交付")
+                    # 旧 _lipsync 成片滞留显式警示（同空 span 分支：口型阶段
+                    # 不删任何成片，仅提示陈旧；清理走手动删除或 -n 新任务）
+                    for code in target_codes:
+                        out_video = build_translated_output_path(video_path, video_path, code)
+                        stale = build_lipsync_output_path(out_video)
+                        if stale.exists():
+                            print(f"[警告] 旧口型成片已陈旧（全部驱动窗被全屏过滤）: "
+                                  f"{stale.name}——可用 --lipsync-reanalyze 重新分析，"
+                                  f"或手动删除 / 用 -n 新任务清理")
+                    failures.append((label, f"全部驱动窗未达全屏脸线，口型阶段未执行"))
+                    continue
+
         if not spans:
             # 整个口型阶段未执行 = 显式失败：警告 + 指向分析报告 + 计入失败清单
             report_rel = f"segments/{lsu.LIPSYNC_DIRNAME}/{lsu.PLAN_REPORT_FILENAME}"
@@ -1893,6 +2018,11 @@ def _lipsync_analyze(
             'spans': spans,
             'target_wh': target_wh,
             'orig_dims': orig_dims,
+            # Basic 全屏过滤被剔窗记录（原则 22）：被剔 span index 升序列表；
+            # None = 未启用/无被剔窗。供下游并集容器整跳判定与成片级覆盖
+            # 记录判据的提示措辞分支（不落盘、不写计划；过滤线值已在 4a
+            # 警告打印，不再随行携带）。
+            'fullscreen_dropped': sorted(dropped_indices) if dropped_indices else None,
         })
     return prepared, failures, skipped
 
@@ -1938,11 +2068,20 @@ def _lipsync_generate(
         spans = prep['spans']
         target_wh = prep['target_wh']
         orig_dims = prep['orig_dims']
+        # Basic 全屏过滤被剔窗（原则 22）：并集容器整跳判定与成片级覆盖
+        # 记录判据的提示措辞分支输入（None = 未启用过滤或无被剔窗，行为与
+        # 非 Basic 一致；覆盖变化本身由覆盖记录判据承载，无需专用旁路）
+        fullscreen_dropped = prep.get('fullscreen_dropped') or None
 
         # 手动全量重做出口：删全部切片/片段/装配产物强制重做
-        # （plan 合法则复用，不重跑分析）
+        # （plan 合法则复用，不重跑分析；成片覆盖记录随切片/片段一并作废）
         if lipsync_clear_cache:
-            deleted, undeleted = lsu.delete_all_span_artifacts(segments_dir)
+            coverage_sidecars = [
+                lsu.assembly_coverage_path(build_lipsync_output_path(
+                    build_translated_output_path(video_path, video_path, code)))
+                for code in target_codes]
+            deleted, undeleted = lsu.delete_all_span_artifacts(
+                segments_dir, coverage_sidecars=coverage_sidecars)
             if deleted:
                 print(f"[lipsync-clear-cache] 已删除 {len(deleted)} 个"
                       f"口型切片/片段")
@@ -1984,10 +2123,12 @@ def _lipsync_generate(
 
         # ── 双开并集（--replace-sub 同开）────────────────────
         # 字幕计划有效且非空才启用；否则 _union_prepare 返回 None，逐语言
-        # 循环走现行 span 精确路径（纯口型退化，行为零变化）
+        # 循环走现行 span 精确路径（纯口型退化，行为零变化）。外层就绪闸
+        # 内含覆盖记录判据（预期覆盖按当前 kept 驱动窗纯本地推导）：全屏
+        # 过滤剔窗等覆盖变化场景自动不走外层跳过，无专用旁路。
         union_ctx = None
         if replace_sub:
-            if _union_products_ready(video_path, segments_dir, plan,
+            if _union_products_ready(video_path, segments_dir, plan, spans,
                                      target_codes, target_wh, logo_png):
                 print(f"  并集口型成片已全部就绪，跳过（{label}）")
                 continue
@@ -2019,7 +2160,8 @@ def _lipsync_generate(
                         logo_png=logo_png, logo_corner=logo_corner,
                         logo_hold=logo_hold, logo_fade=logo_fade,
                         logo_rest=logo_rest, logo_pop=logo_pop,
-                        keep_server_files=keep_server_files, use_gpu=use_gpu)
+                        keep_server_files=keep_server_files, use_gpu=use_gpu,
+                        fullscreen_dropped=fullscreen_dropped)
                 else:
                     gen, skip_n, fail_n = _lipsync_process_language(
                         client, task_id, dest_dir, video_path, segments_dir,
@@ -2028,7 +2170,8 @@ def _lipsync_generate(
                         logo_png=logo_png, logo_corner=logo_corner,
                         logo_hold=logo_hold, logo_fade=logo_fade,
                         logo_rest=logo_rest, logo_pop=logo_pop,
-                        keep_server_files=keep_server_files, use_gpu=use_gpu)
+                        keep_server_files=keep_server_files, use_gpu=use_gpu,
+                        fullscreen_dropped=fullscreen_dropped)
             except KeyboardInterrupt:
                 raise
             except Exception as e:
@@ -3397,6 +3540,7 @@ def _run_lipsync_parallel(
     lipsync_clear_cache: bool,
     lipsync_reanalyze: bool,
     replace_sub: bool,
+    fullscreen_filter: bool = False,
     use_gpu: bool,
     corner_picks: dict | None = None,
 ) -> None:
@@ -3457,7 +3601,7 @@ def _run_lipsync_parallel(
             prepared, failures, skipped = _lipsync_analyze(
                 video_data, skipped_videos, target_codes, server_url,
                 task_id_dir=task_id_dir, lipsync_reanalyze=lipsync_reanalyze,
-                use_gpu=use_gpu)
+                use_gpu=use_gpu, fullscreen_filter=fullscreen_filter)
         except ClientFatalError as e:
             # 双开字幕链前置失约（4a 不产生，防御未来）：join Thread B 后上抛
             analyze_fatal = e
@@ -4086,6 +4230,7 @@ def process_video_pipeline(
             lipsync_clear_cache=lipsync_clear_cache,
             lipsync_reanalyze=lipsync_reanalyze,
             replace_sub=replace_sub,
+            fullscreen_filter=(asr_mode == "basic"),
             use_gpu=use_gpu,
             corner_picks=corner_picks,
         )
