@@ -207,6 +207,32 @@ class TestHelpSurface(unittest.TestCase):
                 self.assertIn("本地装配", help_text)
                 self.assertNotIn("直传", help_text)
 
+    def test_lipsync_help_mentions_compress_short_side(self):
+        """--lipsync 的说明如实区分 Basic 单人入口 256 与其余入口 480（25fps）。"""
+        for entry in self.ENTRYPOINTS:
+            with self.subTest(entry=entry):
+                help_text = _options(self.parsers[entry])["--lipsync"].help
+                self.assertIn("256", help_text)
+                self.assertIn("480", help_text)
+                self.assertIn("25fps", help_text)
+
+    def test_lipsync_face_ratio_flag_exposed_and_help_identical(self):
+        """--lipsync-face-ratio 三入口齐全：float、默认 0.12、说明逐字相同。"""
+        helps = []
+        for entry in self.ENTRYPOINTS:
+            with self.subTest(entry=entry):
+                opts = _options(self.parsers[entry])
+                self.assertTrue(
+                    "--lipsync-face-ratio" in opts,
+                    f"{entry} 缺少口型开关 --lipsync-face-ratio"
+                    f"（现有：{sorted(opts)}）")
+                action = opts["--lipsync-face-ratio"]
+                self.assertIs(action.type, float)
+                self.assertEqual(action.default, 0.12)
+                self.assertTrue(action.help)
+                helps.append(action.help)
+        self.assertEqual(len(set(helps)), 1, helps)
+
     def test_subtitle_mode_flag_exposed_with_choices(self):
         """三入口暴露 --subtitle-mode（choices 单选、默认 None），旧参数已移除。"""
         for entry in self.ENTRYPOINTS:
@@ -377,6 +403,37 @@ class TestFlagPassthrough(unittest.TestCase):
                 self.assertIs(kwargs.get("lipsync_clear_cache"), True)
                 self.assertIs(kwargs.get("lipsync_reanalyze"), False)
 
+    def test_lipsync_face_ratio_forwarded_default(self):
+        """未传 --lipsync-face-ratio：三入口透传默认值 0.12。"""
+        for entry in TestHelpSurface.ENTRYPOINTS:
+            with self.subTest(entry=entry):
+                kwargs = self._invoke(entry, [])
+                self.assertEqual(kwargs.get("lipsync_face_ratio"), 0.12)
+
+    def test_lipsync_face_ratio_forwarded_explicit(self):
+        """显式 --lipsync-face-ratio 0.15：三入口原样透传。"""
+        for entry in TestHelpSurface.ENTRYPOINTS:
+            with self.subTest(entry=entry):
+                kwargs = self._invoke(
+                    entry, ["--lipsync", "--lipsync-face-ratio", "0.15"])
+                self.assertEqual(kwargs.get("lipsync_face_ratio"), 0.15)
+
+    def test_compress_target_short_side_per_entry(self):
+        """Basic 单人入口传 256；正常/批量入口不传（管线默认 480）。"""
+        import inspect
+        default_short_side = inspect.signature(
+            video_translate.process_video_pipeline
+        ).parameters["compress_target_short_side"].default
+        self.assertEqual(default_short_side, 480)
+        for entry in TestHelpSurface.ENTRYPOINTS:
+            with self.subTest(entry=entry):
+                kwargs = self._invoke(entry, [])
+                if entry == "video_translate_basic.py":
+                    self.assertEqual(
+                        kwargs.get("compress_target_short_side"), 256)
+                else:
+                    self.assertNotIn("compress_target_short_side", kwargs)
+
 
 class TestStep4Kwargs(unittest.TestCase):
     """Step 4 把口型开关放进 _run_lipsync_parallel 的 kwargs（单一路线，无分流）。
@@ -435,6 +492,25 @@ class TestSubtitleModePredicates(unittest.TestCase):
                 self.assertIs(video_translate._sub_mode_active(mode), active)
                 self.assertIs(video_translate._sub_mode_replaces(mode), replaces)
                 self.assertIs(video_translate._sub_mode_erases(mode), erases)
+
+
+class TestLipsyncCompressShortSide(unittest.TestCase):
+    """口型分析压缩件有效短边真值表：--subtitle-mode 激活时 720 优先。"""
+
+    def test_truth_table(self):
+        cases = [
+            # (入口传入短边, subtitle_mode, 期望有效短边)
+            (480, None, 480),
+            (256, None, 256),
+            (256, "replace", 720),
+        ]
+        for short_side, subtitle_mode, expect in cases:
+            with self.subTest(short_side=short_side,
+                              subtitle_mode=subtitle_mode):
+                self.assertEqual(
+                    video_translate._lipsync_compress_short_side(
+                        short_side, subtitle_mode),
+                    expect)
 
 
 class TestNeedCompressedUpload(unittest.TestCase):

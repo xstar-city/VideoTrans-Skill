@@ -4,14 +4,16 @@
 覆盖：
 - plan_staleness_reason 判据顺序与文案：分析口径版本（未记录 / 非整数 / 变更）
   先于压缩视频 md5 与 ASR 句窗指纹；plan / meta 缺失口径；判据 7
-  （plan.analysis.asd.audio_source：vocals 复用 / embedded 陈旧 / 缺字段陈旧）。
+  （plan.analysis.asd.audio_source：vocals 复用 / embedded 陈旧 / 缺字段陈旧）；
+  判据 8 脸高占比门覆盖值（存档未记录 / 不符陈旧，相等可复用）。
 - write_plan_meta 写出的 sidecar 键集与取值（analyzer_version == 当前口径版本，
-  md5 == compute_file_md5）。
+  face_height_ratio 入档，md5 == compute_file_md5）。
 - _lipsync_prepare_plan：fresh 复用（只刷新服务端 plan 副本、本地文件不动）；
-  版本变更 / 旧存档无版本 / force_reanalyze / md5 变更 / 句窗变更 /
-  证据音源口径漂移（embedded → 当前须 vocals）→ 重分析
-  （上传压缩件、跑 analyze、删旧切片与片段、下载新 plan 与报告、写回带版本的
-  meta）；旧切片删不掉 → RuntimeError 且 plan/meta 保持重分析前内容。
+  版本变更 / 旧存档无版本 / 脸高占比变更或旧存档无记录 / force_reanalyze /
+  md5 变更 / 句窗变更 / 证据音源口径漂移（embedded → 当前须 vocals）→ 重分析
+  （上传压缩件、跑 analyze（携带 --face-height-ratio）、删旧切片与片段、下载
+  新 plan 与报告、写回带版本与脸高占比的 meta）；旧切片删不掉 → RuntimeError
+  且 plan/meta 保持重分析前内容。
 - _run_lipsync_stage：分析 0 个驱动区间 → 警告（指向分析报告）并计失败；
   旧 _lipsync 成片提示 --lipsync-reanalyze；lipsync_reanalyze 透传 force_reanalyze。
 
@@ -46,7 +48,7 @@ import video_translate as vt
 _OK = {"status": "done", "return_code": 0}
 
 LOCAL_PLAN = {
-    "plan_version": 6,
+    "plan_version": 7,
     "payload_fingerprint": "fp-local",
     "analysis": {"n_total_frames": 50,
                  "asd": {"audio_source": "vocals"}},
@@ -56,7 +58,7 @@ LOCAL_PLAN = {
 }
 
 NEW_PLAN = {
-    "plan_version": 6,
+    "plan_version": 7,
     "payload_fingerprint": "fp-remote-new",
     "analysis": {"n_total_frames": 100,
                  "asd": {"audio_source": "vocals"}},
@@ -76,7 +78,7 @@ def _plan_bytes(plan: dict) -> bytes:
 def _stale_embedded_plan() -> dict:
     """音源口径为 embedded 的计划（判据 7 应判陈旧，供「证据口径漂移重分析」用例）。"""
     return {
-        "plan_version": 6,
+        "plan_version": 7,
         "payload_fingerprint": "fp-embedded",
         "analysis": {"n_total_frames": 20,
                      "asd": {"audio_source": "embedded"}},
@@ -128,7 +130,7 @@ class TestPlanStalenessReason(unittest.TestCase):
 
     def _plan(self, asd_audio_source='vocals'):
         """组最小 plan；asd_audio_source=None 表示 plan 无 analysis.asd 字段。"""
-        plan = {"plan_version": 6, "payload_fingerprint": "fp",
+        plan = {"plan_version": 7, "payload_fingerprint": "fp",
                 "analysis": {"n_total_frames": 50}, "spans": [{"index": 0}]}
         if asd_audio_source is not None:
             plan["analysis"]["asd"] = {"audio_source": asd_audio_source}
@@ -140,6 +142,7 @@ class TestPlanStalenessReason(unittest.TestCase):
             "compressed_video_md5": "md5-a",
             "asr_windows_fingerprint": "fp-a",
             "analyzer_version": lsu.LIPSYNC_ANALYZER_VERSION,
+            "face_height_ratio": 0.12,
             "n_windows": 1,
             "archived_at": "2026-01-01T00:00:00",
         }
@@ -228,6 +231,40 @@ class TestPlanStalenessReason(unittest.TestCase):
             self._plan("embedded"), self._meta(), "md5-a", "fp-b")
         self.assertEqual(reason, "ASR 句窗结构变更")
 
+    # ---- 判据 8：脸高占比门覆盖值（原则 23）------------------------------
+
+    def test_face_height_ratio_missing_is_stale(self):
+        """旧存档 meta 无 face_height_ratio 键：零兼容，判陈旧。"""
+        meta = self._meta()
+        meta.pop("face_height_ratio")
+        reason = lsu.plan_staleness_reason(
+            self._plan(), meta, "md5-a", "fp-a")
+        self.assertIsNotNone(reason)
+        self.assertIn("未记录脸高占比门覆盖值", reason)
+
+    def test_face_height_ratio_changed_is_stale(self):
+        """存档 0.12 vs 本次期望 0.15：判陈旧。"""
+        reason = lsu.plan_staleness_reason(
+            self._plan(), self._meta(face_height_ratio=0.12),
+            "md5-a", "fp-a", face_height_ratio=0.15)
+        self.assertIsNotNone(reason)
+        self.assertIn("脸高占比门覆盖值变更", reason)
+        self.assertIn("0.12", reason)
+        self.assertIn("0.15", reason)
+
+    def test_face_height_ratio_match_reusable(self):
+        """存档与本次期望相等（0.12）：该维度不判陈旧，可复用。"""
+        self.assertIsNone(lsu.plan_staleness_reason(
+            self._plan(), self._meta(face_height_ratio=0.12),
+            "md5-a", "fp-a", face_height_ratio=0.12))
+
+    def test_face_height_ratio_checked_after_md5(self):
+        """判据顺序：压缩视频 md5（判据 5）先于判据 8。"""
+        reason = lsu.plan_staleness_reason(
+            self._plan(), self._meta(face_height_ratio=0.15),
+            "md5-b", "fp-a", face_height_ratio=0.12)
+        self.assertEqual(reason, "压缩视频内容变更")
+
 
 class TestWritePlanMeta(unittest.TestCase):
     """write_plan_meta：sidecar 键集与取值。"""
@@ -247,14 +284,30 @@ class TestWritePlanMeta(unittest.TestCase):
             self.assertEqual(
                 set(meta),
                 {"compressed_video", "compressed_video_md5",
-                 "asr_windows_fingerprint", "analyzer_version", "n_windows",
-                 "archived_at"})
+                 "asr_windows_fingerprint", "analyzer_version",
+                 "face_height_ratio", "n_windows", "archived_at"})
             self.assertEqual(
                 meta["analyzer_version"], lsu.LIPSYNC_ANALYZER_VERSION)
+            self.assertEqual(meta["face_height_ratio"], 0.12)
             self.assertEqual(
                 meta["compressed_video_md5"],
                 lsu.compute_file_md5(compressed))
             self.assertEqual(meta["n_windows"], 2)
+
+    def test_face_height_ratio_recorded(self):
+        """face_height_ratio 传入值落 sidecar 键，写入后读回一致。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            compressed = root / "1_upload_480p.mp4"
+            compressed.write_bytes(b"compressed-bytes")
+            windows = [
+                {"stem": "0.510", "start_s": 0.51, "duration_s": 2.0},
+            ]
+            meta_file = root / "lipsync-plan.meta.json"
+            lsu.write_plan_meta(meta_file, compressed, windows,
+                                face_height_ratio=0.15)
+            meta = json.loads(meta_file.read_text(encoding="utf-8"))
+            self.assertEqual(meta["face_height_ratio"], 0.15)
 
 
 class _PlanFixture(unittest.TestCase):
@@ -356,7 +409,8 @@ class TestPreparePlan(_PlanFixture):
             client, plan, spans, _text = self._prepare()
         self.assertEqual(
             self._runs(client),
-            [("run", "lipsync_stage.py", ["analyze", "1/1.mp4"])])
+            [("run", "lipsync_stage.py",
+              ["analyze", "1/1.mp4", "--face-height-ratio", "0.12"])])
         self.assertEqual(
             self._uploads(client),
             [("upload", str(self.compressed), "1/1.mp4")])
@@ -378,6 +432,32 @@ class TestPreparePlan(_PlanFixture):
         meta = json.loads(self.meta_file.read_text(encoding="utf-8"))
         self.assertEqual(
             meta["analyzer_version"], lsu.LIPSYNC_ANALYZER_VERSION)
+        self.assertEqual(spans, NEW_PLAN["spans"])
+
+    def test_old_archive_without_face_ratio_reanalyzes(self):
+        """旧存档 sidecar 无 face_height_ratio：零兼容，重分析并写入期望值。"""
+        self._rewrite_meta(_drop=("face_height_ratio",))
+        client, _plan, spans, text = self._prepare()
+        self.assertEqual(len(self._runs(client)), 1)
+        self.assertIn("未记录脸高占比门覆盖值", text)
+        meta = json.loads(self.meta_file.read_text(encoding="utf-8"))
+        self.assertEqual(meta["face_height_ratio"], 0.12)
+        self.assertEqual(spans, NEW_PLAN["spans"])
+
+    def test_face_ratio_changed_reanalyzes(self):
+        """脸高占比覆盖值变更：重分析；存档值 == 本次发送 analyze 的参数值。"""
+        client = _FakeClient("http://mock")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            _plan, spans = vt._lipsync_prepare_plan(
+                client, "task-1", "1", self.video, self.segments, False,
+                lipsync_face_ratio=0.15)
+        self.assertEqual(
+            self._runs(client),
+            [("run", "lipsync_stage.py",
+              ["analyze", "1/1.mp4", "--face-height-ratio", "0.15"])])
+        meta = json.loads(self.meta_file.read_text(encoding="utf-8"))
+        self.assertEqual(meta["face_height_ratio"], 0.15)
         self.assertEqual(spans, NEW_PLAN["spans"])
 
     def test_force_reanalyze_on_fresh_plan(self):
@@ -406,7 +486,8 @@ class TestPreparePlan(_PlanFixture):
         client, _plan, spans, text = self._prepare()
         self.assertEqual(
             self._runs(client),
-            [("run", "lipsync_stage.py", ["analyze", "1/1.mp4"])])
+            [("run", "lipsync_stage.py",
+              ["analyze", "1/1.mp4", "--face-height-ratio", "0.12"])])
         self.assertIn("说话人脸证据音源口径不符", text)
         self.assertEqual(spans, NEW_PLAN["spans"])
 
@@ -452,9 +533,11 @@ class TestStageNoDrivingSpans(unittest.TestCase):
         force_calls = []
 
         def fake_prepare(client, task_id, dest_dir, video_path, segments_dir,
-                         use_gpu, *, force_reanalyze=False):
+                         use_gpu, *, force_reanalyze=False,
+                         lipsync_face_ratio=0.12,
+                         compress_target_short_side=480):
             force_calls.append(force_reanalyze)
-            return ({"plan_version": 6, "payload_fingerprint": "fp",
+            return ({"plan_version": 7, "payload_fingerprint": "fp",
                      "analysis": {"n_total_frames": 1,
                                   "asd": {"audio_source": "vocals"}},
                      "spans": []}, [])

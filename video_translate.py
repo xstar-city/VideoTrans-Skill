@@ -125,6 +125,13 @@ def _sub_mode_erases(mode: str | None) -> bool:
     return mode == 'erase-replace'
 
 
+def _lipsync_compress_short_side(compress_target_short_side: int,
+                                 subtitle_mode: str | None) -> int:
+    """口型分析压缩件有效短边：镜像 Step 1 压缩口径矩阵（--subtitle-mode
+    激活时 720 优先，否则入口传入值：正常/完整 480、Basic 256）。"""
+    return 720 if _sub_mode_active(subtitle_mode) else compress_target_short_side
+
+
 # ============================================================
 # 辅助函数
 # ============================================================
@@ -499,13 +506,18 @@ def _lipsync_remote_rel(dest_dir: str, *parts: str) -> str:
 def _lipsync_prepare_plan(client, task_id: str, dest_dir: str,
                           video_path: Path, segments_dir: Path,
                           use_gpu: bool, *,
-                          force_reanalyze: bool = False) -> tuple[dict, list[dict]]:
+                          force_reanalyze: bool = False,
+                          lipsync_face_ratio: float = 0.12,
+                          compress_target_short_side: int = 480) -> tuple[dict, list[dict]]:
     """4a：归属计划就绪（合法复用 / 陈旧重分析），返回 (plan, spans)。
 
     plan 陈旧判定（由本侧判定，口型服务不负责）：压缩视频 md5 +
-    ASR 句窗指纹 + 分析口径版本 与存档 sidecar 比对，任一不符即重跑
-    analyze；重分析后 span 序号全部重派生，旧切片与片段全量作废。
-    force_reanalyze=True（--lipsync-reanalyze）跳过复用判定强制重分析。
+    ASR 句窗指纹 + 分析口径版本 + 脸高占比门覆盖值 与存档 sidecar 比对，
+    任一不符即重跑 analyze；重分析后 span 序号全部重派生，旧切片与片段
+    全量作废。force_reanalyze=True（--lipsync-reanalyze）跳过复用判定强制
+    重分析。lipsync_face_ratio = 本次分析发送且入档的脸高占比门覆盖值；
+    compress_target_short_side = 现场重压回退的短边（调用方按压缩口径矩阵
+    裁决后的有效值）。
     """
     windows, warnings = lsu.parse_asr_windows(segments_dir / ASR_DIRNAME)
     for w in warnings:
@@ -525,14 +537,17 @@ def _lipsync_prepare_plan(client, task_id: str, dest_dir: str,
         # 原视频同名替换后压缩件重生成（mtime 口径与 HD 切片一致）——
         # 旧压缩件贴新视频会让 md5 陈旧判据失真
         print(f"压缩视频缺失或旧于原视频，现场压缩: {compressed_path.name}...")
-        compress_video_for_upload(video_path, compressed_path, use_gpu=use_gpu)
+        compress_video_for_upload(
+            video_path, compressed_path,
+            target_short_side=compress_target_short_side, use_gpu=use_gpu)
     compressed_md5 = lsu.compute_file_md5(compressed_path)
 
     if force_reanalyze:
         reason = '--lipsync-reanalyze 手动重分析'
     else:
         reason = lsu.plan_staleness_reason(
-            plan, meta, compressed_md5, lsu.asr_windows_fingerprint(windows))
+            plan, meta, compressed_md5, lsu.asr_windows_fingerprint(windows),
+            face_height_ratio=lipsync_face_ratio)
     if reason is None:
         # plan 合法复用（原声未变 ⇒ 归属不重算）：
         # 刷新服务端 plan 副本供 generate 使用（幂等，同内容覆盖）
@@ -549,8 +564,11 @@ def _lipsync_prepare_plan(client, task_id: str, dest_dir: str,
     client.upload(compressed_path, task_id=task_id, dest_path=remote_video)
     print(f"远程口型分析: {video_path.name}（归属链，GPU，约 1× 视频时长）...")
     try:
-        _run_remote_script(client, "lipsync_stage.py",
-                           ["analyze", remote_video], task_id, "口型分析")
+        _run_remote_script(
+            client, "lipsync_stage.py",
+            ["analyze", remote_video,
+             "--face-height-ratio", str(lipsync_face_ratio)],
+            task_id, "口型分析")
     except Exception:
         _lipsync_try_download(client, task_id, remote_report,
                               lsu.plan_report_path(segments_dir))
@@ -581,7 +599,7 @@ def _lipsync_prepare_plan(client, task_id: str, dest_dir: str,
     _lipsync_try_download(client, task_id, remote_report,
                           lsu.plan_report_path(segments_dir))
     lsu.write_plan_meta(lsu.plan_meta_path(segments_dir), compressed_path,
-                        windows)
+                        windows, face_height_ratio=lipsync_face_ratio)
 
     plan, plan_err = lsu.load_plan(plan_file)
     if plan is None:
@@ -1919,6 +1937,8 @@ def _lipsync_analyze(
     *,
     task_id_dir: Path | None = None,
     lipsync_reanalyze: bool = False,
+    lipsync_face_ratio: float = 0.12,
+    compress_target_short_side: int = 480,
     use_gpu: bool = False,
     fullscreen_filter: bool = False,
 ) -> tuple[list[dict], list[tuple[str, str]], int]:
@@ -1973,7 +1993,9 @@ def _lipsync_analyze(
         try:
             plan, spans = _lipsync_prepare_plan(
                 client, task_id, dest_dir, video_path, segments_dir, use_gpu,
-                force_reanalyze=lipsync_reanalyze)
+                force_reanalyze=lipsync_reanalyze,
+                lipsync_face_ratio=lipsync_face_ratio,
+                compress_target_short_side=compress_target_short_side)
         except KeyboardInterrupt:
             raise
         except Exception as e:
@@ -2239,6 +2261,8 @@ def _run_lipsync_stage(
     keep_server_files: bool = False,
     lipsync_clear_cache: bool = False,
     lipsync_reanalyze: bool = False,
+    lipsync_face_ratio: float = 0.12,
+    compress_target_short_side: int = 480,
     subtitle_mode: str | None = None,
     logo_png: Path | None = None,
     logo_corner: str = "auto",
@@ -2267,7 +2291,9 @@ def _run_lipsync_stage(
     prepared, failures, skipped = _lipsync_analyze(
         video_data, skipped_videos, target_codes, server_url,
         task_id_dir=task_id_dir, lipsync_reanalyze=lipsync_reanalyze,
-        use_gpu=use_gpu)
+        use_gpu=use_gpu, lipsync_face_ratio=lipsync_face_ratio,
+        compress_target_short_side=_lipsync_compress_short_side(
+            compress_target_short_side, subtitle_mode))
     _lipsync_generate(
         prepared, target_codes, server_url,
         keep_server_files=keep_server_files,
@@ -3590,6 +3616,8 @@ def _run_lipsync_parallel(
     lipsync_reanalyze: bool,
     subtitle_mode: str | None = None,
     fullscreen_filter: bool = False,
+    lipsync_face_ratio: float = 0.12,
+    compress_target_short_side: int = 480,
     use_gpu: bool,
     corner_picks: dict | None = None,
 ) -> None:
@@ -3646,11 +3674,15 @@ def _run_lipsync_parallel(
 
         # 主线程：远程 GPU 串行队列首段——4a 口型分析（与烧录重叠）
         _log("--- Step 4a: 口型分析（远程 GPU 串行队列）---")
+        effective_short_side = _lipsync_compress_short_side(
+            compress_target_short_side, subtitle_mode)
         try:
             prepared, failures, skipped = _lipsync_analyze(
                 video_data, skipped_videos, target_codes, server_url,
                 task_id_dir=task_id_dir, lipsync_reanalyze=lipsync_reanalyze,
-                use_gpu=use_gpu, fullscreen_filter=fullscreen_filter)
+                use_gpu=use_gpu, fullscreen_filter=fullscreen_filter,
+                lipsync_face_ratio=lipsync_face_ratio,
+                compress_target_short_side=effective_short_side)
         except ClientFatalError as e:
             # 双开字幕链前置失约（4a 不产生，防御未来）：join Thread B 后上抛
             analyze_fatal = e
@@ -3744,6 +3776,8 @@ def process_video_pipeline(
     subtitle_mode: str | None = None,
     lipsync_clear_cache: bool = False,
     lipsync_reanalyze: bool = False,
+    lipsync_face_ratio: float = 0.12,
+    compress_target_short_side: int = 480,
     burn_logo: bool = True,
     burn_logo_image: Path | None = None,
     burn_logo_corner: str = "auto",
@@ -3765,7 +3799,8 @@ def process_video_pipeline(
           （mp3 体积 ~ mp4 视频流的 1/10）。
         - 任一开关开启：本地压缩视频 -> 上传压缩版给服务端（原名上传，
           保持 stem 一致）。压缩口径按模式（--subtitle-mode 默认关）：
-          · 纯 -v / 纯 --lipsync（无 --subtitle-mode）：480p/25fps；
+          · 纯 -v / 纯 --lipsync（无 --subtitle-mode）：compress_target_short_side
+            （默认 480p，Basic 单人入口传 256）/25fps；
           · --subtitle-mode 单开（任一模式）：720p/源帧率（字幕坐标契约：
             不改帧率帧数）；
           · --subtitle-mode 与 -v/--lipsync 同开：720p/25fps（一份件两 analyze 共用）。
@@ -3954,7 +3989,8 @@ def process_video_pipeline(
 
         if upload_compressed_video:
             # 压缩视频后上传，节省上传带宽。压缩口径矩阵（--subtitle-mode 默认关）：
-            #   纯 -v / 纯 --lipsync（默认，无 --subtitle-mode）：480p/25fps
+            #   纯 -v / 纯 --lipsync（默认，无 --subtitle-mode）：
+            #     compress_target_short_side/25fps（默认 480p，Basic 单人入口 256p）
             #   --subtitle-mode 单开（任一模式）：720p/源帧率（字幕坐标契约：不改帧率帧数）
             #   --subtitle-mode 与 -v/--lipsync 同开：720p/25fps（一份件两 analyze 共用）
             # -v：服务端 diarization 阶段结合视觉信号切分说话人；
@@ -3971,7 +4007,7 @@ def process_video_pipeline(
                 print(f"[警告] 原视频探测失败，压缩件复用按目标短边判定: {e}")
 
             # 本任务期望的压缩口径（按模式矩阵；复用判断与压缩共用同一组值）
-            target_short_side, target_fps, fps_note = 480, 25, "25fps"
+            target_short_side, target_fps, fps_note = compress_target_short_side, 25, "25fps"
             if _sub_mode_active(subtitle_mode):
                 target_short_side = 720
                 if not (enable_visual_diarization or lipsync):
@@ -4282,6 +4318,8 @@ def process_video_pipeline(
             lipsync_reanalyze=lipsync_reanalyze,
             subtitle_mode=subtitle_mode,
             fullscreen_filter=(asr_mode == "basic"),
+            lipsync_face_ratio=lipsync_face_ratio,
+            compress_target_short_side=compress_target_short_side,
             use_gpu=use_gpu,
             corner_picks=corner_picks,
         )
@@ -4475,7 +4513,7 @@ def main():
                    help='翻译成片后追加口型对齐（上传压缩视频远程分析归属 → 逐驱动窗切高清片段远程生成 → '
                         '本地装配），输出 <原名>_translated_<语言>_lipsync.mp4，翻译成片不受影响。'
                         '将自动上传压缩视频：--subtitle-mode 指定时压缩到 720p/25fps，'
-                        '默认 480p/25fps。'
+                        '默认压缩短边 Basic 单人入口 256、其余入口 480（25fps）。'
                         '交付分辨率长边 ≤1920。视频分析不限时长（超长视频分析耗时约与视频等长）；'
                         '句级增量重跑，失败只警告并继续。默认关闭。')
     p.add_argument('--lipsync-clear-cache', action='store_true',
@@ -4487,6 +4525,11 @@ def main():
                         '旧口型切片/片段全部作废并重新生成，装配成片自动重装配'
                         '（分析约 1× 视频时长）。用于归属计划仍判可复用、'
                         '但需按当前分析逻辑重出的场景。'
+                        '仅 --lipsync 开启时生效。')
+    p.add_argument('--lipsync-face-ratio', type=float, default=0.12,
+                   help='口型对齐轨迹质量脸高占比门覆盖值（float，默认 0.12）：'
+                        '覆盖服务端归属分析的 face_height_ratio_p50 门，'
+                        '越小越宽松。默认 0.12 与现行一致，默认路径行为不变；'
                         '仅 --lipsync 开启时生效。')
     # 连接目标：--local 直连本机服务端（调试用）；默认走云端调度器自动分配
     p.add_argument('--local', action='store_true',
@@ -4594,6 +4637,7 @@ def main():
             subtitle_mode=args.subtitle_mode,
             lipsync_clear_cache=args.lipsync_clear_cache,
             lipsync_reanalyze=args.lipsync_reanalyze,
+            lipsync_face_ratio=args.lipsync_face_ratio,
             burn_logo=args.burn_logo,
             burn_logo_image=args.burn_logo_image,
             burn_logo_corner=args.burn_logo_corner,

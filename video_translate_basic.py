@@ -100,7 +100,7 @@ def main():
                    help='翻译成片后追加口型对齐（上传压缩视频远程分析归属 → 逐驱动窗切高清片段远程生成 → '
                         '本地装配），输出 <原名>_translated_<语言>_lipsync.mp4，翻译成片不受影响。'
                         '将自动上传压缩视频：--subtitle-mode 指定时压缩到 720p/25fps，'
-                        '默认 480p/25fps。'
+                        '默认压缩短边 Basic 单人入口 256、其余入口 480（25fps）。'
                         '交付分辨率长边 ≤1920。视频分析不限时长（超长视频分析耗时约与视频等长）；'
                         '句级增量重跑，失败只警告并继续。默认关闭。')
     p.add_argument('--lipsync-clear-cache', action='store_true',
@@ -112,6 +112,11 @@ def main():
                         '旧口型切片/片段全部作废并重新生成，装配成片自动重装配'
                         '（分析约 1× 视频时长）。用于归属计划仍判可复用、'
                         '但需按当前分析逻辑重出的场景。'
+                        '仅 --lipsync 开启时生效。')
+    p.add_argument('--lipsync-face-ratio', type=float, default=0.12,
+                   help='口型对齐轨迹质量脸高占比门覆盖值（float，默认 0.12）：'
+                        '覆盖服务端归属分析的 face_height_ratio_p50 门，'
+                        '越小越宽松。默认 0.12 与现行一致，默认路径行为不变；'
                         '仅 --lipsync 开启时生效。')
     # ── 工作流参数 ──
     p.add_argument('--stop-after-translation', action='store_true',
@@ -183,6 +188,9 @@ def main():
             subtitle_mode=args.subtitle_mode,
             lipsync_clear_cache=args.lipsync_clear_cache,
             lipsync_reanalyze=args.lipsync_reanalyze,
+            lipsync_face_ratio=args.lipsync_face_ratio,
+            # Basic 单人入口分析压缩短边 256（正常/完整入口维持默认 480）
+            compress_target_short_side=256,
             burn_logo=args.burn_logo,
             burn_logo_image=args.burn_logo_image,
             burn_logo_corner=args.burn_logo_corner,

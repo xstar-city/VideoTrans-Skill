@@ -65,7 +65,8 @@ PLAN_META_FILENAME = 'lipsync-plan.meta.json'
 #     `analysis.asd`；证据一份制，口型宪法原则 19，plan_version 5）。
 # v7：分析口径变更（段窗归一：TBDub 自测时长含 mp3 padding 裁到下句起点，
 #     plan_version 6）。
-LIPSYNC_ANALYZER_VERSION = 7
+# v8：分析口径变更（脸高占比门参数化：覆盖值入档并参与陈旧判定，plan_version 7）。
+LIPSYNC_ANALYZER_VERSION = 8
 
 # 口型服务工作帧率（交付统一 25fps）
 WORK_FPS = 25
@@ -183,7 +184,7 @@ def load_plan(plan_file: Path) -> tuple[dict | None, str | None]:
         return None, f"plan 文件不可读（{exc}）"
     if not isinstance(plan, dict):
         return None, "plan 结构异常（非对象）"
-    if plan.get('plan_version') != 6:
+    if plan.get('plan_version') != 7:
         return None, f"plan_version 不受支持: {plan.get('plan_version')!r}"
     if not isinstance(plan.get('spans'), list):
         return None, "plan 缺少 spans 数组"
@@ -202,13 +203,16 @@ def load_plan_meta(meta_file: Path) -> dict | None:
 
 
 def write_plan_meta(meta_file: Path, compressed_video: Path,
-                    windows: list[dict]) -> None:
-    """存档 plan 时写入陈旧判定 sidecar（压缩视频 md5 + 句窗指纹 + 分析口径版本）。"""
+                    windows: list[dict], *,
+                    face_height_ratio: float = 0.12) -> None:
+    """存档 plan 时写入陈旧判定 sidecar（压缩视频 md5 + 句窗指纹 + 分析口径
+    版本 + 脸高占比门覆盖值）。"""
     meta = {
         'compressed_video': compressed_video.name,
         'compressed_video_md5': compute_file_md5(compressed_video),
         'asr_windows_fingerprint': asr_windows_fingerprint(windows),
         'analyzer_version': LIPSYNC_ANALYZER_VERSION,
+        'face_height_ratio': face_height_ratio,
         'n_windows': len(windows),
         'archived_at': datetime.now().isoformat(timespec='seconds'),
     }
@@ -219,14 +223,16 @@ def write_plan_meta(meta_file: Path, compressed_video: Path,
 
 def plan_staleness_reason(plan: dict | None, meta: dict | None,
                           compressed_md5: str | None,
-                          windows_fp: str) -> str | None:
+                          windows_fp: str,
+                          face_height_ratio: float = 0.12) -> str | None:
     """判定 plan 是否陈旧，返回原因文本；None = 可复用。
 
     失效判据（按序）：① 计划缺失或不可读；② 存档 sidecar 缺失或损坏；
     ③ 存档未记录分析口径版本 / 记录值非整数（零兼容，旧存档与损坏存档一律重跑）；
     ④ 分析口径版本与当前不符；⑤ 压缩视频内容变更；⑥ 句窗结构变更；
     ⑦ 计划的说话人脸证据音源口径非分离人声轨（判据 7，管此后漂移；
-    03 §2 / 04 §2）。
+    03 §2 / 04 §2）；⑧ 存档未记录脸高占比门覆盖值（零兼容）或与本次
+    请求值不符（判据 8，原则 23，03 §2）。
     译文 / TTS 变更不触发（指纹不含文本）。
     """
     if plan is None:
@@ -253,6 +259,13 @@ def plan_staleness_reason(plan: dict | None, meta: dict | None,
     if audio_source != 'vocals':
         return (f'说话人脸证据音源口径不符：计划 {audio_source!r} → 当前 '
                 f'须为分离人声轨（vocals）')
+    archived_ratio = meta.get('face_height_ratio')
+    if archived_ratio is None:
+        return (f'存档未记录脸高占比门覆盖值，当前请求值 '
+                f'{face_height_ratio}')
+    if archived_ratio != face_height_ratio:
+        return (f'脸高占比门覆盖值变更：存档 {archived_ratio} → 当前 '
+                f'{face_height_ratio}')
     return None
 
 
