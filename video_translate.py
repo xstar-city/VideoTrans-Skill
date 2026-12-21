@@ -48,6 +48,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -4546,10 +4547,6 @@ def main():
     p.add_argument('--new-task', '-n', action='store_true',
                    help='强制从头重新翻译：删除本地已翻译视频、segments 目录和 .vt_task_id 文件，'
                         '在服务端创建全新任务。用于需要完全重跑的场景。')
-    p.add_argument('--keep-server-files', '-k', action='store_true',
-                   help='调试用：跑完后不归档、不删除服务端任务目录，方便检查中间产物。'
-                        '注意：audio_translate 已通过 --no-archive 禁止自动归档，'
-                        '本参数额外跳过 video_translate 最终的归档步骤。')
 
     
     args = p.parse_args()
@@ -4630,7 +4627,7 @@ def main():
             edit_rerun=args.edit_rerun,
             stop_after_translation=args.stop_after_translation,
             new_task=args.new_task,
-            keep_server_files=args.keep_server_files,
+            keep_server_files=os.environ.get('VT_KEEP_SERVER_FILES') == '1',
             asr_reselect=args.asr_reselect,
             final_lufs=args.final_lufs,
             lipsync=args.lipsync,

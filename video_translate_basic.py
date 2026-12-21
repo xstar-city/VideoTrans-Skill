@@ -28,6 +28,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from pathlib import Path
 
@@ -130,8 +131,6 @@ def main():
                    help='编辑重跑模式：检测本地编辑（改ASR/改翻译/替换合成音频/删语种/删mp3/删txt），'
                         '上传修改的文件并删除服务端对应的下游产物，服务端跳过ASR直接从翻译开始。'
                         '要求服务端已有该任务的运行记录。')
-    p.add_argument('--keep-server-files', '-k', action='store_true',
-                   help='调试用：跑完后不归档、不删除服务端任务目录，方便检查中间产物。')
 
     args = p.parse_args()
 
@@ -182,7 +181,7 @@ def main():
             stop_after_translation=args.stop_after_translation,
             new_task=args.new_task,
             edit_rerun=args.edit_rerun,
-            keep_server_files=args.keep_server_files,
+            keep_server_files=os.environ.get('VT_KEEP_SERVER_FILES') == '1',
             final_lufs=args.final_lufs,
             lipsync=args.lipsync,
             subtitle_mode=args.subtitle_mode,
