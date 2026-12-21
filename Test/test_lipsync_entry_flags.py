@@ -303,7 +303,9 @@ class TestFlagPassthrough(unittest.TestCase):
         def fake_pipeline(*args, **kwargs):
             calls.append(kwargs)
 
-        flags = list(extra_flags)
+        # -s 已改为必填（无默认值）：本测试只关注口型/字幕开关透传，
+        # 统一补一个合法源语言让参数解析通过
+        flags = ["-s", "zh"] + list(extra_flags)
         with contextlib.redirect_stdout(io.StringIO()):
             if entry == "video_translate.py":
                 argv = ["video_translate.py", str(self.video),

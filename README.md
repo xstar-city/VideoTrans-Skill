@@ -42,28 +42,29 @@ VideoTrans 是目前市面上**唯一**能同时解决以下难题的方案：
 
 ```bash
 # 单个视频 → 英语
-python video_translate.py "1.mp4" -t en
+python video_translate.py "1.mp4" -s zh -t en
 
 # 多个视频 + 多个语种
-python video_translate.py "1.mp4" "2.mp4" -t en hi ja
+python video_translate.py "1.mp4" "2.mp4" -s zh -t en hi ja
 
-# 源视频为其他语言（非中文/英文），必须用 -s 指定源语言代码
+# 源语言 -s 必填：告诉管线源视频是什么语言（路由 ASR 引擎与识别模式）
+python video_translate.py "1.mp4" -s zh -t en   # 中文视频翻译成英语
 python video_translate.py "1.mp4" -s ja -t en   # 日语视频翻译成英语
 python video_translate.py "1.mp4" -s ko -t zh   # 韩语视频翻译成中文
 ```
 
-> ⚠️ **源语言参数 `-s`**：默认值为 `zh`（中文），中文和英文视频可不指定。**如果源视频是其他语言（日语、韩语、法语等），必须用 `-s` 指定源语言代码**，否则 ASR 会按中文识别，导致识别失败或乱码。支持的语言代码见 [支持的语种](#3-支持的语种)。
+> ⚠️ **源语言参数 `-s` 必填**：不传直接报错，无默认值。源语言决定 ASR 引擎选择与识别模式——实测缺省会按错误语言识别，导致句级切分残缺、尾部语音整段丢失（如英文源缺省按中文识别）。支持的语言代码见 [支持的语种](#3-支持的语种)。
 
 ### 2. 翻译音频
 
 ```bash
-python audio_translate.py "1.mp3" -t en
+python audio_translate.py "1.mp3" -s zh -t en
 ```
 
 ### 3. 批量视频翻译
 
 ```bash
-python batch_video_translate.py "E:\短剧\《逐玉》" -t en
+python batch_video_translate.py "E:\短剧\《逐玉》" -s zh -t en
 ```
 
 **用法与 `video_translate.py` 基本一致**，区别是传入的不是视频文件，而是**目录**——每个视频独立目录的上级目录即可。脚本会递归扫描，自动找到所有视频。
@@ -86,16 +87,16 @@ python batch_video_translate.py "E:\短剧\《逐玉》" -t en
 | 项 | 内容 |
 |---|---|
 | **何时用** | 翻译 / 重新配音视频或音频、短剧出海多语种、保留原音色或指定音色、AI 对口型 |
-| **一条调用** | `python video_translate.py "1.mp4" -t en hi` |
+| **一条调用** | `python video_translate.py "1.mp4" -s zh -t en hi` |
 | **输入** | 视频/音频；每个视频一个独立文件夹；可选同名 `.srt` |
 | **输出** | `<stem>_translated_<lang>.mp4` + `segments/` 中间产物（见[示例效果](#示例效果)） |
 | **默认运行** | 云端调度器自动分配空闲 GPU 节点，全忙自动排队 |
-| **关键约束** | 源语言非中/英必须 `-s` 指定；中断重跑同命令即续跑；`--edit-rerun` 只重跑受影响部分 |
+| **关键约束** | 源语言 `-s` 必填（不传即报错）；中断重跑同命令即续跑；`--edit-rerun` 只重跑受影响部分 |
 
 > 术语：本 skill 的本地命令行部分下文称「客户端」，与承载 AI 推理的「服务端」相对。
 
 ```bash
-python video_translate.py 视频1.mp4 视频2.mp4 -t en hi
+python video_translate.py 视频1.mp4 视频2.mp4 -s zh -t en hi
 ```
 
 **两个维度的批量处理：**
@@ -157,7 +158,7 @@ python video_translate.py 视频1.mp4 视频2.mp4 -t en hi
 
 ```bash
 # 关闭 ASR 候选重选（省去批量识别耗时，仅用已有指标选优）
-python video_translate.py "1.mp4" -t en --no-asr-reselect
+python video_translate.py "1.mp4" -s zh -t en --no-asr-reselect
 ```
 
 > ⚠️ 默认开启会增加 ASR 批量识别耗时。对翻译完整性有要求的场景建议保持开启（可拦截 TTS 丢读漏字）。音色替换（`video_voice_replace.py`）同样支持此参数。
@@ -326,7 +327,7 @@ VideoTrans 采用 **skill（本地客户端）-服务端** 分离架构：
 适合单人讲座、教学视频、播客等单人主讲场景，预置精简参数，命令更简洁：
 
 ```bash
-python video_translate_basic.py "1.mp4" -t en
+python video_translate_basic.py "1.mp4" -s zh -t en
 ```
 
 预置设置（与高级模式的差异）：
@@ -346,7 +347,7 @@ python video_translate_basic.py "1.mp4" -t en
 
 ```bash
 # 默认高级参数
-python video_translate.py "1.mp4" -t en
+python video_translate.py "1.mp4" -s zh -t en
 
 ```
 
@@ -355,7 +356,7 @@ python video_translate.py "1.mp4" -t en
 | 参数 | 说明 | 默认值 |
 |------|------|--------|
 | `-t` / `--target` | 目标语言代码（可指定多个，空格分隔），如 `-t en` 或 `-t en hi`。代码见[支持的语种](#3-支持的语种) | `en` |
-| `-s` / `--source` | 源语言代码。中文和英文视频可不指定；**其他语言（日语、韩语、法语等）必须指定**，否则 ASR 按中文识别导致失败。代码见[支持的语种](#3-支持的语种) | `zh` |
+| `-s` / `--source` | 源语言代码（**必填**，不传即报错）。源语言决定 ASR 引擎选择与识别模式，实测缺省按错误语言识别会整段丢尾。代码见[支持的语种](#3-支持的语种) | 无默认 |
 | `--separate` / `--no-separate` | 是否启用人声分离（去背景音）。默认开启；传 `--no-separate` 关闭。 | 启用 |
 | `--detect-nonverbal-and-singing` / `--no-detect-nonverbal-and-singing` | 检测「非语言人声」（笑/咳/喷嚏/掌声/叹息）与「唱歌」段，从 vocals 分流到背景音轨道以保留在最终输出中。这些虽是人声但无需翻译，适用于短剧、电影等场景。默认开启；传 `--no-detect-nonverbal-and-singing` 关闭。 | 启用 |
 | `--denoise` | 降噪级别：`none` / `normal` / `aggressive` | `aggressive` |
@@ -424,8 +425,8 @@ DEFAULT_MODELS = ['qwen3.8-flash', 'qwen3.8-flash', 'gemini-3.5-flash-lite', 'gp
 仅翻译音频文件，不涉及视频处理：
 
 ```bash
-python audio_translate.py "1.mp3" -t en
-python audio_translate.py "1.mp3" "2.mp3" -t en hi
+python audio_translate.py "1.mp3" -s zh -t en
+python audio_translate.py "1.mp3" "2.mp3" -s zh -t en hi
 ```
 
 ### 批量视频翻译 `batch_video_translate.py`
@@ -433,7 +434,7 @@ python audio_translate.py "1.mp3" "2.mp3" -t en hi
 批量翻译目录下的所有视频（如整部短剧的多个片段）：
 
 ```bash
-python batch_video_translate.py "E:\短剧\《逐玉》" -t en
+python batch_video_translate.py "E:\短剧\《逐玉》" -s zh -t en
 ```
 
 **用法与 `video_translate.py` 基本一致**，区别是传入的不是视频文件，而是**目录**--每个视频独立目录的上级目录即可。脚本会递归扫描，自动找到所有视频，校验独立目录/目录名唯一性，跳过已翻译的视频。口型对齐开关（`-l` / `--lipsync`、`--lipsync-clear-cache`、`--lipsync-reanalyze`）同样可用，逐条视频生效；单条失败只警告并继续批量，结束时汇总失败清单。
@@ -459,10 +460,10 @@ python batch_video_translate.py "E:\短剧\《逐玉》" -t en
 
 ```bash
 # 视频翻译
-python video_translate.py "1.mp4" -t en --edit-rerun
+python video_translate.py "1.mp4" -s zh -t en --edit-rerun
 
 # 音频翻译
-python audio_translate.py "1.mp3" -t en hi --edit-rerun
+python audio_translate.py "1.mp3" -s zh -t en hi --edit-rerun
 ```
 
 ### 前置条件
@@ -553,14 +554,14 @@ ASR 字幕（`full_text.srt`）和翻译字幕（`full_translation.srt`）共用
 
 ```
 # 1. 首次翻译
-python video_translate.py "1.mp4" -t en
+python video_translate.py "1.mp4" -s zh -t en
 
 # 2. 翻译完成后，编辑本地 ASR 字幕修正识别错误
 #    编辑 1/segments/ASR/full_text.srt（推荐，批量编辑更方便）
 #    或编辑 1/segments/ASR/0.000.txt 逐段修改
 
 # 3. 编辑重跑——只重新翻译受影响的段落
-python video_translate.py "1.mp4" -t en --edit-rerun
+python video_translate.py "1.mp4" -s zh -t en --edit-rerun
 ```
 
 ### 翻译检查工作流（`--stop-after-translation`）
@@ -569,17 +570,17 @@ python video_translate.py "1.mp4" -t en --edit-rerun
 
 ```
 # 1. 仅翻译，跳过 TTS / 音频合并 / 最终混音，生成 full_translation.srt
-python video_translate.py "1.mp4" -t en --stop-after-translation
+python video_translate.py "1.mp4" -s zh -t en --stop-after-translation
 
 # 2. 人工检查 segments/English/full_translation.srt 字幕内容
 #    如需修改翻译，直接编辑 SRT 文件（编辑重跑会自动解析 SRT 回写 txt）
 #    如需调整翻译风格，编辑 segments/English/translation_guidelines.txt 翻译指南
 
 # 3. 编辑重跑——用修改后的 SRT/指南重新翻译，然后继续完整流程
-python video_translate.py "1.mp4" -t en --edit-rerun
+python video_translate.py "1.mp4" -s zh -t en --edit-rerun
 
 # 4. 如翻译无需修改，直接运行完整流程（跳过翻译，从 TTS 开始）
-python video_translate.py "1.mp4" -t en
+python video_translate.py "1.mp4" -s zh -t en
 ```
 
 > 💡 编辑重跑模式与断点续跑兼容。如果编辑重跑过程中途中断，再次执行同样的 `--edit-rerun` 命令即可续跑。
@@ -590,14 +591,14 @@ python video_translate.py "1.mp4" -t en
 
 ```
 # 1. 首次翻译
-python video_translate.py "1.mp4" -t en
+python video_translate.py "1.mp4" -s zh -t en
 
 # 2. 试听 segments/non_speech_vocal_events/ 下的片段
 #    发现 25.290.mp3 是误判（实际是正常说话）
 #    删除该 mp3 文件
 
 # 3. 编辑重跑--服务端删除该片段并重新混音
-python video_translate.py "1.mp4" -t en --edit-rerun
+python video_translate.py "1.mp4" -s zh -t en --edit-rerun
 ```
 
 编辑重跑会删除服务端对应的片段文件，并删除所有语言的 `final.mp3` 触发重新混音。重新混音时该片段不再叠加到背景音轨道。

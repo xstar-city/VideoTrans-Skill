@@ -812,7 +812,7 @@ def main():
     p = argparse.ArgumentParser(description='音频翻译客户端：上传音频到服务端远程执行翻译，增量下载结果。')
     p.add_argument('inputs', nargs='+', help='本地音频文件路径列表 (mp3)。')
     p.add_argument('--target', '-t', dest='targets', nargs='+', default=['en'], choices=ALL_TTS_LANGUAGE_CODES, help='要翻译输出的目标语言代码，默认：en（English）')
-    p.add_argument('--source', '-s', default='zh', choices=ALL_ASR_LANGUAGE_CODES, help='输入音频的源语言代码（例如 en, zh），默认：zh（普通话，也支持中国方言）')
+    p.add_argument('--source', '-s', required=True, choices=ALL_ASR_LANGUAGE_CODES, help='输入音频的源语言代码（必填，例如 en, zh）。源语言路由 ASR 引擎与识别模式，缺失即报错，不设默认值')
     p.add_argument('--separate', action=argparse.BooleanOptionalAction, default=True,
                    help='是否运行人声分离以去除背景音。默认开启；传 --no-separate 关闭，跳过分离直接使用原始音频。')
     p.add_argument('--detect-nonverbal-and-singing', action=argparse.BooleanOptionalAction, default=True,

@@ -701,8 +701,8 @@ def main():
     )
     p.add_argument('inputs', nargs='+', help='本地视频文件路径列表（如一个或多个 mp4）。也支持纯音频 mp3/wav。')
     p.add_argument('--ref', required=True, help='参考音频文件路径（用于语音克隆的音色参考）')
-    p.add_argument('--source', '-s', default='zh', choices=ALL_ASR_LANGUAGE_CODES,
-                   help='输入音频的源语言代码（例如 en, zh），默认：zh')
+    p.add_argument('--source', '-s', required=True, choices=ALL_ASR_LANGUAGE_CODES,
+                   help='输入音频的源语言代码（必填，例如 en, zh）。源语言路由 ASR 引擎与识别模式，缺失即报错，不设默认值')
     p.add_argument('--separate', action=argparse.BooleanOptionalAction, default=False,
                    help='是否运行人声分离以去除背景音。默认关闭；传 --separate 开启。'
                         '开启后 TTS 合成人声会与背景音混音输出 final.mp3；关闭时直接使用 combined.mp3。')
