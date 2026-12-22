@@ -32,7 +32,7 @@ import requests
 # 可把客户端指到测试调度器
 DEFAULT_SCHEDULER_URL = os.environ.get("VT_SCHEDULER_URL", "https://scheduler.xstar.city")
 # 调试用本地服务端（--local 直连，不经调度器）
-DEFAULT_LOCAL_SERVER = "http://localhost:8000"
+DEFAULT_LOCAL_SERVER = "http://localhost:8000/video-translate"
 # 调度器共享令牌（与调度器/worker 端 SCHEDULER_TOKEN 同值）；
 # 客户端可用环境变量 VT_SCHEDULER_TOKEN 覆盖（云端令牌轮换时使用）
 DEFAULT_SCHEDULER_TOKEN = os.environ.get(
