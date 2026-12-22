@@ -469,6 +469,9 @@ def _build_remote_args(args) -> list[str]:
     # ASR 模式
     remote_args.extend(['--asr-mode', args.asr_mode])
 
+    # TTS 说话人模式（single=克隆参考取上一句续写，multi=简单多人恒本句，默认）
+    remote_args.extend(['--tts-speaker-mode', args.tts_speaker_mode])
+
     # 翻译模型
     if args.translation_models:
         remote_args.extend(['--translation-models', args.translation_models])
@@ -825,6 +828,7 @@ def main():
                         '需要启用人声分离。默认开启；传 --no-extract-residual-noise 关闭。')
     
     p.add_argument('--asr-mode', choices=['basic', 'precise'], default='precise', help='ASR 说话人切分模式: basic=ASR 自带说话人切分, precise=二次精细说话人切分（默认）')
+    p.add_argument('--tts-speaker-mode', choices=['single', 'multi'], default='multi', help='TTS 说话人模式: single=单人（TTS 克隆参考取上一句续写，00 原则 46）；multi=简单多人（两人对话不重叠，克隆参考恒用本句，默认）')
     p.add_argument('--enable-visual-diarization', dest='enable_visual_diarization', action='store_true', default=False, help=argparse.SUPPRESS)
     
     p.add_argument('--translation-models', default='', help='用于翻译的逗号分隔模型列表。空值使用服务端默认值。')
