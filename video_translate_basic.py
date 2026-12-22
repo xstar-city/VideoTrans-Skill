@@ -120,6 +120,10 @@ def main():
                         '越小越宽松。默认 0.12 与现行一致，默认路径行为不变；'
                         '仅 --lipsync 开启时生效。')
     # ── 工作流参数 ──
+    p.add_argument('--tts-speaker-mode', choices=['single', 'multi'], default='multi',
+                   help='TTS 说话人模式：single=单人（TTS 克隆参考取上一句续写，00 原则 46）；'
+                        'multi=简单多人（两人对话不重叠，克隆参考恒用本句，默认）。'
+                        '确认真单说话人时才传 single。')
     p.add_argument('--stop-after-translation', action='store_true',
                    help='翻译完成后停止流水线，跳过 TTS / 音频合并 / 最终混音。'
                         '翻译完成后始终生成 full_translation.srt 字幕文件。'
@@ -175,6 +179,7 @@ def main():
             extract_residual_noise=args.extract_residual_noise,
             denoise=args.denoise,
             asr_mode="basic",               # 基本模式使用 ASR 自带说话人切分
+            tts_speaker_mode=args.tts_speaker_mode,
             translation_models=args.translation_models,
             extra_translation_guideline=args.extra_translation_guideline,
             # ── 工作流参数 ──

@@ -3759,6 +3759,7 @@ def process_video_pipeline(
     extract_residual_noise: bool = True,
     denoise: str = "aggressive",
     asr_mode: str = "precise",
+    tts_speaker_mode: str = "multi",
     translation_models: str = "",
     review_models: str | None = None,
     tts_aware_max_retries: int = TTS_AWARE_MAX_DURATION_RETRIES,
@@ -4138,6 +4139,7 @@ def process_video_pipeline(
             audio_argv.append("--no-extract-residual-noise")
         audio_argv.extend(["--denoise", denoise])
         audio_argv.extend(["--asr-mode", asr_mode])
+        audio_argv.extend(["--tts-speaker-mode", tts_speaker_mode])
         if translation_models:
             audio_argv.extend(["--translation-models", translation_models])
         # 审查模型链：纯传参；缺省不传则服务端沿用翻译模型链通用段审查
@@ -4454,6 +4456,7 @@ def main():
                         '需要启用人声分离。默认开启；传 --no-extract-residual-noise 关闭。')
     
     p.add_argument('--asr-mode', choices=['basic', 'precise'], default='precise', help='ASR 说话人切分模式: basic=ASR 自带说话人切分, precise=二次精细说话人切分（默认）')
+    p.add_argument('--tts-speaker-mode', choices=['single', 'multi'], default='multi', help='TTS 说话人模式: single=单人（TTS 克隆参考取上一句续写，00 原则 46）；multi=简单多人（两人对话不重叠，克隆参考恒用本句，默认）')
     p.add_argument('--enable-visual-diarization', '-vd', action=argparse.BooleanOptionalAction, default=False,
                    help='是否启用视觉辅助说话人切分（视觉 diarization）。默认关闭。'
                         '默认（未指定 --subtitle-mode 且不开 --lipsync）本地抽 mp3 上传服务端（带宽友好）；'
@@ -4617,6 +4620,7 @@ def main():
             extract_residual_noise=args.extract_residual_noise,
             denoise=args.denoise,
             asr_mode=args.asr_mode,
+            tts_speaker_mode=args.tts_speaker_mode,
             translation_models=args.translation_models,
             review_models=args.review_models,
             tts_aware_max_retries=args.tts_aware_max_retries,
