@@ -88,6 +88,31 @@ def get_client_key() -> str:
     return key
 
 
+# ── 会话级默认令牌（调度器分配后登记，release/取消时清除）──────────────
+# 调度器 JobSession.ensure 分配节点成功后 set_default_session_token 登记
+# 会话令牌；此后新建的 RemoteScriptClient（未显式传 api_key，如各阶段直连
+# worker URL 的 client）默认以它作 Bearer 鉴权。release() / 取消清理时
+# clear_default_session_token() 注销，防止令牌泄漏到下一个任务。
+_default_session_token: str | None = None
+
+
+def set_default_session_token(token: str | None) -> None:
+    """登记调度器分配的会话令牌（全局默认鉴权令牌）。"""
+    global _default_session_token
+    _default_session_token = token
+
+
+def clear_default_session_token() -> None:
+    """清除会话级默认令牌（release / 取消清理路径调用）。"""
+    global _default_session_token
+    _default_session_token = None
+
+
+def get_default_session_token() -> str | None:
+    """读取当前会话级默认令牌（未登记/已清除返回 None）。"""
+    return _default_session_token
+
+
 def normalize_server_url(server: str, port: int = 8000) -> str:
     """将用户输入的服务端地址规范化为完整 URL。
 
@@ -285,10 +310,11 @@ class RemoteScriptClient:
         return self._client_key
 
     def _headers(self) -> dict:
-        """构建请求头"""
+        """构建请求头（显式 api_key 优先；否则回退会话级默认令牌）。"""
         h = {}
-        if self.api_key:
-            h["Authorization"] = f"Bearer {self.api_key}"
+        token = self.api_key or get_default_session_token()
+        if token:
+            h["Authorization"] = f"Bearer {token}"
         return h
 
     # ─── 健康检查 ──────────────────────────────────────────
