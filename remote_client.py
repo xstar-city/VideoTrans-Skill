@@ -131,12 +131,15 @@ def normalize_server_url(server: str, port: int = 8000) -> str:
             # URL 解析失败，回退为原样返回
             return server
         parsed_port = parsed.port
+        # 显式路径后缀（如 /video-translate）必须保留：服务端按路由前缀
+        # 挂载、根路径 404（服务 URL 后缀约定），探活与业务请求都要带上
+        path = (parsed.path or "").rstrip("/")
         if parsed_port:
-            return f"{parsed.scheme}://{host}:{parsed_port}"
+            return f"{parsed.scheme}://{host}:{parsed_port}{path}"
         if parsed.scheme == "https":
             # https 裸域名走默认 443 端口，不追加本地服务默认端口（:8000 连不上）
-            return f"https://{host}"
-        return f"http://{host}:{port}"
+            return f"https://{host}{path}"
+        return f"http://{host}:{port}{path}"
     return f"http://{server}:{port}"
 
 
