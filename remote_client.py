@@ -113,6 +113,35 @@ def get_default_session_token() -> str | None:
     return _default_session_token
 
 
+_LOCAL_TOKEN_FILENAME = "local_token"
+
+
+def local_token_path() -> Path:
+    """本机操作员共享令牌路径（$HOME/.videotrans/local_token，部署期下发）。"""
+    return Path.home() / _CLIENT_KEY_DIRNAME / _LOCAL_TOKEN_FILENAME
+
+
+def get_local_token() -> str | None:
+    """读取本机操作员共享令牌（VT_LOCAL_TOKEN 环境变量优先，其次令牌文件）。
+
+    仅用于 loopback 直连（--local 本机服务端）：Worker 会话桥 strict 模式下，
+    变更类端点（upload/run/cancel/…）凭「部署期共享令牌精确匹配」放行本机
+    直连（平台化/用户与计费 00 立法的本机直连豁免）。无令牌返回 None。
+    """
+    env_token = os.environ.get("VT_LOCAL_TOKEN", "").strip()
+    if env_token:
+        return env_token
+    try:
+        path = local_token_path()
+        if path.exists():
+            stored = path.read_text(encoding="utf-8").strip()
+            if stored:
+                return stored
+    except OSError:
+        pass
+    return None
+
+
 def normalize_server_url(server: str, port: int = 8000) -> str:
     """将用户输入的服务端地址规范化为完整 URL。
 
@@ -313,9 +342,13 @@ class RemoteScriptClient:
         return self._client_key
 
     def _headers(self) -> dict:
-        """构建请求头（显式 api_key 优先；否则回退会话级默认令牌）。"""
+        """构建请求头（显式 api_key 优先；loopback 直连回退本机操作员令牌）。"""
         h = {}
         token = self.api_key or get_default_session_token()
+        if not token:
+            host = (urlparse(self.base_url).hostname or "").lower()
+            if host in ("localhost", "127.0.0.1", "::1"):
+                token = get_local_token()
         if token:
             h["Authorization"] = f"Bearer {token}"
         return h
