@@ -76,6 +76,7 @@ from Common.config import build_compressed_upload_path, build_translated_output_
 from Common.video_utils import (
     compress_video_for_upload,
     detect_gpu_available,
+    detect_nvenc_encoder,
     extract_audio_ffmpeg,
     mux_audio_into_video,
 )
@@ -1478,8 +1479,9 @@ def _assemble_union_video(original_video: Path, final_audio: Path,
         pieces, base_index=0, clip_input_base=1, out_label='[vcat]',
         base_scale_wh=base_scale_wh)
 
-    if use_gpu:
-        vcodec_args = ['-c:v', 'h264_nvenc', '-preset', 'p5', '-cq', '19']
+    nvenc_codec = detect_nvenc_encoder()
+    if nvenc_codec is not None:
+        vcodec_args = ['-c:v', nvenc_codec, '-preset', 'p5', '-cq', '19']
     else:
         vcodec_args = ['-c:v', 'libx264', '-preset', 'medium', '-crf', '18']
 
@@ -2906,8 +2908,9 @@ def _assemble_subtitle_video(base_video: Path, final_audio: Path,
     concat_flt = lsu.build_concat_filter(
         pieces, base_index=0, clip_input_base=1, out_label='[vcat]', fps=fps)
 
-    if use_gpu:
-        vcodec_args = ['-c:v', 'h264_nvenc', '-preset', 'p5', '-cq', '19']
+    nvenc_codec = detect_nvenc_encoder()
+    if nvenc_codec is not None:
+        vcodec_args = ['-c:v', nvenc_codec, '-preset', 'p5', '-cq', '19']
     else:
         vcodec_args = ['-c:v', 'libx264', '-preset', 'medium', '-crf', '18']
 

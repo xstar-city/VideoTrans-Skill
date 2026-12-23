@@ -37,7 +37,7 @@ from Common.video_utils.logo_overlay import (
     resolve_out_path,
 )
 from Common.video_utils.probe import (
-    detect_gpu_available,
+    detect_nvenc_encoder,
     get_video_dimensions,
     get_video_duration,
 )
@@ -59,10 +59,10 @@ _AUDIO_FALLBACK_KEYWORDS = (
 
 
 def _build_ffmpeg_cmd(video: Path, logo: Path, out_path: Path, duration: float,
-                      filter_complex: str, use_gpu: bool) -> list[str]:
+                      filter_complex: str, nvenc_codec: str | None) -> list[str]:
     """构建单视频 overlay 合成命令（输入布局 0=视频 1=水印，与滤镜链对齐）。"""
-    if use_gpu:
-        vcodec_args = ["-c:v", "h264_nvenc", "-preset", "p5", "-cq", "19"]
+    if nvenc_codec is not None:
+        vcodec_args = ["-c:v", nvenc_codec, "-preset", "p5", "-cq", "19"]
     else:
         vcodec_args = ["-c:v", "libx264", "-preset", "medium", "-crf", "18"]
     return [
@@ -79,7 +79,7 @@ def _build_ffmpeg_cmd(video: Path, logo: Path, out_path: Path, duration: float,
     ]
 
 
-def process_video(video: Path, args: argparse.Namespace, logo_path: Path, use_gpu: bool) -> None:
+def process_video(video: Path, args: argparse.Namespace, logo_path: Path, nvenc_codec: str | None) -> None:
     """处理单个视频：探测 → 选角 → 构建命令 → 合成（--dry-run 只打印）。"""
     duration = get_video_duration(video)
     video_w, video_h = get_video_dimensions(video)
@@ -110,14 +110,14 @@ def process_video(video: Path, args: argparse.Namespace, logo_path: Path, use_gp
           f"→ 熄灭 {args.rest:g}s → 淡入 {args.fade:g}s{pop_txt}）")
 
     out_path = resolve_out_path(video, args.suffix)
-    cmd = _build_ffmpeg_cmd(video, logo_path, out_path, duration, filter_complex, use_gpu)
+    cmd = _build_ffmpeg_cmd(video, logo_path, out_path, duration, filter_complex, nvenc_codec)
 
     if args.dry_run:
         print(f"  [dry-run] 将输出: {out_path}")
         print(f"  [dry-run] ffmpeg 命令:\n    {' '.join(str(part) for part in cmd)}")
         return
 
-    gpu_status = "GPU 加速 (h264_nvenc p5/cq19)" if use_gpu else "CPU 编码 (libx264 medium/crf18)"
+    gpu_status = f"GPU 加速 ({nvenc_codec} p5/cq19)" if nvenc_codec is not None else "CPU 编码 (libx264 medium/crf18)"
     print(f"  视频编码: {gpu_status}")
     print(f"  输出: {out_path}")
 
@@ -211,7 +211,7 @@ def main() -> None:
         print("[错误] ffmpeg 未在 PATH 中找到")
         sys.exit(1)
 
-    use_gpu = detect_gpu_available()
+    nvenc_codec = detect_nvenc_encoder()
 
     videos = [Path(v) for v in args.videos]
     ok_count = 0
@@ -223,7 +223,7 @@ def main() -> None:
             continue
         print(f"[处理] {video.name}")
         try:
-            process_video(video, args, logo_path, use_gpu)
+            process_video(video, args, logo_path, nvenc_codec)
             ok_count += 1
         except Exception as exc:
             print(f"[警告] 处理失败，跳过（继续下一个）: {video.name}: {exc}")
