@@ -64,6 +64,26 @@ def load_pat() -> str:
 # ─── 提交摘要与持久提交键 ────────────────────────────────────
 
 
+def derive_task_title(input_files: list[str | Path]) -> str | None:
+    """从输入推导任务展示名：多文件同目录取目录名，单文件取文件名（≤80 字符）。
+
+    只用于门户页显示（调度器 jobs.title）；失败一律返回 None，不影响登记。
+    """
+    try:
+        paths = [Path(p) for p in input_files if str(p).strip()]
+        if not paths:
+            return None
+        if len(paths) == 1:
+            name = paths[0].stem
+        else:
+            parents = {p.parent for p in paths}
+            name = paths[0].parent.name if len(parents) == 1 else paths[0].stem
+        name = name.strip()
+        return name[:80] or None
+    except Exception:
+        return None
+
+
 def compute_request_digest(input_files: list[str | Path]) -> str:
     """计算提交请求摘要（内容冲突检测依据）。
 
@@ -266,7 +286,8 @@ class SchedulerClient:
 
     def register_job(self, client_id: str, idempotency_key: str,
                      request_digest: str, node_type: str | None = None,
-                     source_language: str | None = None) -> dict:
+                     source_language: str | None = None,
+                     title: str | None = None) -> dict:
         """登记任务（POST /jobs；200/201 返回含 job_id 的记录）。
 
         节点类型二选一（解析在登记侧，见 平台化/06 §2.1）：
@@ -277,6 +298,8 @@ class SchedulerClient:
           - 未给 source_language → 报文带 node_type（None 时取缺省类型
             DEFAULT_NODE_TYPE，旧行为不变）。
 
+        title：展示名（可选，≤200 字符，超长 ValueError）——用户门户页
+        「任务」列显示用，一般传输入目录名/文件名；不参与幂等摘要。
         幂等键冲突码 409（服务端确认）；403 为无权操作（保留防御）。
         """
         body = {
@@ -284,6 +307,8 @@ class SchedulerClient:
             "idempotency_key": idempotency_key,
             "request_digest": request_digest,
         }
+        if title:
+            body["title"] = str(title)
         if source_language:
             if node_type is not None:
                 raise ValueError(
@@ -779,7 +804,8 @@ class JobSession:
                     job = client.register_job(
                         client_id, idempotency_key, digest,
                         node_type=node_type,
-                        source_language=source_language)
+                        source_language=source_language,
+                        title=derive_task_title(input_files))
                     break
                 except SchedulerError as e:
                     if (e.status_code in _transient_codes
