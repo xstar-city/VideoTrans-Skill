@@ -338,6 +338,49 @@ class SchedulerClient:
         resp = self._request("POST", f"/jobs/{job_id}/cancel")
         return self._expect_json(resp, "取消任务")
 
+    def mint_portal_url(self, job_id: str | None = None, *,
+                        client_key: str | None = None,
+                        ttl_sec: float = 7200.0) -> str | None:
+        """签发用户门户链接（POST /api/link，非一次性、默认 2 小时时效）。
+
+        返回 portal_url（/user?t=<视图链接>，任务列表 + GPU 库存页）；
+        未配置链接功能 / 网络失败 / 响应异常一律返回 None，不抛异常——
+        打开进度页是辅助体验，不能影响任务提交主链路。
+        """
+        try:
+            body: dict = {"ttl_sec": float(ttl_sec), "one_time": False}
+            if client_key:
+                body["client_key"] = client_key
+            if job_id:
+                body["client_key"] = client_key or f"skill-{job_id}"
+                body["job_id"] = job_id
+            elif not client_key:
+                return None  # 无 client_key 且无 job_id：无处挂链接，直接放弃
+            data = self._expect_json(
+                self._request("POST", "/api/link", json_body=body,
+                              timeout=(5, 15)), "签发门户链接")
+            url = data.get("portal_url") or data.get("url")
+            return url if isinstance(url, str) and url else None
+        except Exception:
+            return None
+
+    def open_job_page(self, job_id: str | None = None, *,
+                      client_key: str | None = None,
+                      ttl_sec: float = 7200.0) -> str | None:
+        """签发门户链接并用默认浏览器打开；返回打开的 URL，失败静默返回 None。
+
+        任何失败（链接签发、浏览器打开）都不抛异常、不打断任务主链路。
+        """
+        url = self.mint_portal_url(job_id, client_key=client_key,
+                                   ttl_sec=ttl_sec)
+        if not url:
+            return None
+        try:
+            webbrowser.open(url)
+        except Exception:
+            return None
+        return url
+
     def allocate(self, job_id: str, client_id: str) -> dict | None:
         """申请分配节点（POST /allocate）。200 返回分配会话；202 排队中返回 None。"""
         self.last_allocate_detail = None
