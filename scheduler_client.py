@@ -32,6 +32,9 @@ from remote_client import (
 DEFAULT_NODE_TYPE = "vt"          # 缺省节点类型（调度器 DEFAULT_ALLOCATE_TYPE 同值）
 DEFAULT_RENEW_INTERVAL = 300.0    # 续租间隔秒（任务执行期自动续租）
 DEFAULT_POLL_SECONDS = 5.0        # 分配排队重询间隔秒
+# 执行节点就绪等待参数（用户 2026-12-24 拍板：15s 间隔 / 5 分钟上限）
+_WORKER_READY_INTERVAL = 15.0     # 节点未就绪时轮询间隔秒
+_WORKER_READY_TIMEOUT = 300.0     # 节点就绪等待上限秒
 _PAT_FILENAME = "newapi_pat"      # PAT 文件名（03 §5.2：~/.videotrans/newapi_pat，600 权限）
 _STATE_FILENAME = ".vt_job.json"  # 提交键持久化文件（与 .vt_task_id 同目录约定）
 _CLIENT_KEY_DIRNAME = ".videotrans"
@@ -122,11 +125,16 @@ def save_submission_state(state_dir: str | Path, data: dict) -> Path:
     try:
         tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
         os.replace(tmp, path)
-    except Exception:
+    except Exception as e:
         try:
             tmp.unlink(missing_ok=True)
         except OSError:
             pass
+        if isinstance(e, OSError) and getattr(e, "winerror", None) in (32, 5):
+            # Windows 共享冲突(32)/拒绝访问(5)：同目录已有客户端在写
+            raise RuntimeError(
+                f"已有客户端正在处理此目录的任务，请等它结束或换目录"
+                f"（文件被占用: {path}）") from e
         raise
     return path
 
@@ -628,6 +636,51 @@ class JobSession:
     def worker_url(self) -> str:
         return self._worker_url
 
+    def _wait_worker_ready(self) -> None:
+        """等待执行节点 worker 就绪（GET /health 返回 200）。
+
+        节点刚分配时可能仍在 booting/warming，:8000 不通不等于节点故障：
+        探活失败时以调度器 GET /jobs/{id} 的 node_state/node_starting 为准——
+        启动中则等待（15s 间隔、5 分钟上限，用户 2026-12-24 拍板），
+        failed 立即失败；超时抛 ConnectionError（断点续跑语义保留）。
+        """
+        worker_url = self._worker_url.rstrip("/")
+        health_url = f"{worker_url}/health"
+        started = time.monotonic()
+        while True:
+            try:
+                resp = requests.get(health_url, timeout=10)
+                if resp.status_code == 200:
+                    return
+            except requests.exceptions.RequestException:
+                pass
+            node_state = None
+            node_starting = False
+            try:
+                job = self._client.get_job(self._job_id)
+                if isinstance(job, dict):
+                    node_state = job.get("node_state")
+                    node_starting = bool(job.get("node_starting"))
+            except Exception:
+                pass
+            if node_state == "failed":
+                raise ConnectionError(
+                    f"执行节点启动失败（调度器节点状态: failed，"
+                    f"节点地址: {worker_url}）")
+            elapsed = time.monotonic() - started
+            if elapsed >= _WORKER_READY_TIMEOUT:
+                raise ConnectionError(
+                    f"等待执行节点就绪超时（已等待 {elapsed:.0f} 秒，"
+                    f"节点地址: {worker_url}）：节点仍在启动中，"
+                    f"稍后可重跑续接（断点续跑语义保留）")
+            if node_starting or node_state in ("booting", "warming"):
+                print(f"节点启动中，预计 1~2 分钟"
+                      f"（调度器节点状态: {node_state}）")
+            else:
+                print(f"等待节点服务就绪…"
+                      f"（调度器节点状态: {node_state or '未知'}）")
+            time.sleep(_WORKER_READY_INTERVAL)
+
     def open_panel_link(self) -> None:
         """签发门户页链接并用默认浏览器打开（尽力而为，失败不阻断）。
 
@@ -934,6 +987,8 @@ class JobSession:
         state["epoch"] = alloc["epoch"]
         state["url"] = alloc["url"]
         save_submission_state(state_dir, state)
+        # 节点可能仍在启动/预热：等待 worker /health 就绪后再进入执行
+        session._wait_worker_ready()
         global _active_session
         _active_session = session
         set_default_session_token(alloc["session_token"])

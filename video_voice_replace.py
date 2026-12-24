@@ -694,8 +694,26 @@ def process_voice_replace_pipeline(
 # 命令行入口
 # ============================================================
 
-def main():
-    p = argparse.ArgumentParser(
+class _LangArgParser(argparse.ArgumentParser):
+    """语种参数（--source/--target）报错单行化：不输出 usage 与完整 choices 表。"""
+
+    def error(self, message: str):
+        if 'arguments are required' in message:
+            if '--source' in message:
+                self.exit(2, '缺少 --source（源语言代码，必填，例如 zh/en），完整列表见 --help\n')
+            if '--target' in message:
+                self.exit(2, '缺少 --target（目标语言代码，例如 zh/en），完整列表见 --help\n')
+        elif 'invalid choice' in message:
+            value = message.split('invalid choice: ', 1)[1].split(' (choose from', 1)[0].strip()
+            if '--source' in message:
+                self.exit(2, f"无效的 --source 值: {value}（源语言代码，例如 zh/en），完整列表见 --help\n")
+            if '--target' in message:
+                self.exit(2, f"无效的 --target 值: {value}（目标语言代码，例如 zh/en），完整列表见 --help\n")
+        super().error(message)
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    p = _LangArgParser(
         description='视频音色替换：提取音频 -> 远程 ASR + TTS 语音克隆 -> 本地替换视频音轨。'
                     '使用统一参考音频做语音克隆，保持音频时间卡点。'
     )
@@ -727,6 +745,11 @@ def main():
                    help='编辑重跑模式：检测本地对 segments/ 的编辑（改 ASR 文本、删合成音频 mp3），'
                         '同步到服务端后仅重跑受影响的部分。要求已有 task_id。')
 
+    return p
+
+
+def main():
+    p = build_arg_parser()
     args = p.parse_args()
 
     # 验证参考音频

@@ -23,6 +23,8 @@ import tempfile
 import threading
 import time
 import unittest
+
+import requests
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
@@ -326,6 +328,31 @@ class TestDigestAndState(unittest.TestCase):
             "job_id": "j", "idempotency_key": "k", "request_digest": "d"})
         names = sorted(p.name for p in self.state_dir.iterdir())
         self.assertEqual(names, [".vt_job.json"])
+
+    def test_save_file_lock_winerror_32_or_5_raises_friendly_error(self):
+        """Windows 共享冲突(32)/拒绝访问(5) → RuntimeError 友好文案并保留原异常链。"""
+        data = {"job_id": "j", "idempotency_key": "k", "request_digest": "d"}
+        for winerror in (32, 5):
+            with self.subTest(winerror=winerror):
+                err = PermissionError(13, "in use", None, winerror)
+                with mock.patch.object(Path, "write_text", side_effect=err):
+                    with self.assertRaises(RuntimeError) as cm:
+                        save_submission_state(self.state_dir, data)
+                msg = str(cm.exception)
+                self.assertIn("已有客户端正在处理此目录的任务，请等它结束或换目录", msg)
+                self.assertIn(str(submission_state_path(self.state_dir)), msg)
+                self.assertIs(cm.exception.__cause__, err)
+                self.assertFalse((self.state_dir / ".vt_job.json.tmp").exists())
+
+    def test_save_other_oserror_propagates_and_cleans_tmp(self):
+        """普通 OSError（winerror 非 32/5/None）→ 原样上抛并清理 .tmp。"""
+        err = OSError("disk full")
+        data = {"job_id": "j", "idempotency_key": "k", "request_digest": "d"}
+        with mock.patch.object(Path, "write_text", side_effect=err):
+            with self.assertRaises(OSError) as cm:
+                save_submission_state(self.state_dir, data)
+        self.assertIs(cm.exception, err)
+        self.assertFalse((self.state_dir / ".vt_job.json.tmp").exists())
 
 
 # ─── C. SchedulerClient 协议 ───────────────────────────────────
@@ -669,8 +696,20 @@ class TestJobSession(_StubServerMixin, unittest.TestCase):
         self._webbrowser_patch = mock.patch.object(
             scheduler_client.webbrowser, "open")
         self.webbrowser_open = self._webbrowser_patch.start()
+        # 分配后节点就绪等待：默认 health 返回 200，避免既有流程用例真实探活
+        self._orig_requests_get = scheduler_client.requests.get
+
+        def _fake_requests_get(url, *args, **kwargs):
+            if str(url).endswith("/health"):
+                return mock.Mock(status_code=200)
+            return self._orig_requests_get(url, *args, **kwargs)
+
+        self._health_get_patch = mock.patch.object(
+            scheduler_client.requests, "get", side_effect=_fake_requests_get)
+        self._health_get_patch.start()
 
     def tearDown(self):
+        self._health_get_patch.stop()
         with contextlib.redirect_stdout(io.StringIO()):
             for s in self._sessions:
                 try:
@@ -944,6 +983,107 @@ class TestJobSession(_StubServerMixin, unittest.TestCase):
             with self.assertRaises(ConnectionError) as cm:
                 self._ensure(poll_seconds=0.01)
         self.assertIn("调度器持续返回 5xx", str(cm.exception))
+
+    def test_ensure_waits_worker_ready_when_node_booting(self):
+        """节点 booting/node_starting → 打印启动中提示，health 200 后就绪返回。"""
+        _route("POST", "/jobs", 201, {"job_id": "job-1"})
+        _route("POST", "/allocate", 200, self._alloc())
+        _route("POST", "/release", 200, {"ok": True})
+        # 登记后恢复门消费一次 get_job；等待循环读两次 booting 后转 online
+        states = [
+            {"node_state": "booting", "node_starting": True},
+            {"node_state": "booting", "node_starting": True},
+            {"node_state": "booting", "node_starting": True},
+            {"node_state": "online", "node_starting": False},
+        ]
+
+        def fake_get_job(self_client, job_id):
+            return states.pop(0) if len(states) > 1 else states[0]
+
+        health_effects = [
+            requests.exceptions.ConnectionError("refused"),
+            mock.Mock(status_code=503),
+            mock.Mock(status_code=503),
+            mock.Mock(status_code=200),
+        ]
+
+        def fake_get(url, *args, **kwargs):
+            self.assertTrue(str(url).endswith("/health"))
+            self.assertEqual(kwargs.get("timeout"), 10)
+            effect = health_effects.pop(0)
+            if isinstance(effect, Exception):
+                raise effect
+            return effect
+
+        buf = io.StringIO()
+        started = time.monotonic()
+        with mock.patch.object(scheduler_client.requests, "get", side_effect=fake_get), \
+                mock.patch.object(SchedulerClient, "get_job", fake_get_job), \
+                mock.patch.object(scheduler_client, "_WORKER_READY_INTERVAL", 0.001):
+            with contextlib.redirect_stdout(buf):
+                session = self._ensure()
+        elapsed = time.monotonic() - started
+        self.assertEqual(session.worker_url, "http://node-test:8000")
+        out = buf.getvalue()
+        self.assertIn("节点启动中，预计 1~2 分钟（调度器节点状态: booting）", out)
+        self.assertEqual(out.count("节点启动中，预计 1~2 分钟"), 2)
+        self.assertIn("等待节点服务就绪…", out)
+        self.assertLess(elapsed, 2.0)
+
+    def test_ensure_worker_ready_timeout_raises_connection_error(self):
+        """等待超上限 → ConnectionError 含断点续跑文案，总等待不超上限。"""
+        _route("POST", "/jobs", 201, {"job_id": "job-1"})
+        _route("POST", "/allocate", 200, self._alloc())
+        health_calls = []
+
+        def fake_get(url, *args, **kwargs):
+            health_calls.append(url)
+            raise requests.exceptions.ConnectionError("refused")
+
+        def fake_get_job(self_client, job_id):
+            return {"node_state": "booting", "node_starting": True}
+
+        buf = io.StringIO()
+        started = time.monotonic()
+        with mock.patch.object(scheduler_client.requests, "get", side_effect=fake_get), \
+                mock.patch.object(SchedulerClient, "get_job", fake_get_job), \
+                mock.patch.object(scheduler_client, "_WORKER_READY_INTERVAL", 0.01), \
+                mock.patch.object(scheduler_client, "_WORKER_READY_TIMEOUT", 0.05):
+            with contextlib.redirect_stdout(buf):
+                with self.assertRaises(ConnectionError) as cm:
+                    self._ensure()
+        elapsed = time.monotonic() - started
+        msg = str(cm.exception)
+        self.assertIn("节点仍在启动中，稍后可重跑续接（断点续跑语义保留）", msg)
+        self.assertIn("http://node-test:8000", msg)
+        self.assertIn("已等待", msg)
+        self.assertIn("节点启动中，预计 1~2 分钟（调度器节点状态: booting）",
+                      buf.getvalue())
+        self.assertLess(elapsed, 1.0)
+        self.assertLessEqual(len(health_calls), 10)
+
+    def test_ensure_worker_ready_failed_node_raises_immediately(self):
+        """调度器 node_state=failed → 立即 ConnectionError，不等满上限。"""
+        _route("POST", "/jobs", 201, {"job_id": "job-1"})
+        _route("POST", "/allocate", 200, self._alloc())
+
+        def fake_get(url, *args, **kwargs):
+            raise requests.exceptions.ConnectionError("refused")
+
+        def fake_get_job(self_client, job_id):
+            return {"node_state": "failed", "node_starting": False}
+
+        started = time.monotonic()
+        with mock.patch.object(scheduler_client.requests, "get", side_effect=fake_get), \
+                mock.patch.object(SchedulerClient, "get_job", fake_get_job):
+            with contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(ConnectionError) as cm:
+                    self._ensure()
+        elapsed = time.monotonic() - started
+        msg = str(cm.exception)
+        self.assertIn("failed", msg)
+        self.assertIn("http://node-test:8000", msg)
+        self.assertLess(elapsed, 1.0)
 
     def test_ensure_keyboard_interrupt_cancels_queue(self):
         """排队中 Ctrl+C → cancel_job 被调用且 KeyboardInterrupt 原样上抛。"""

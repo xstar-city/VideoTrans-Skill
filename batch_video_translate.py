@@ -284,8 +284,26 @@ def print_batch_timing(
 # 命令行入口
 # ============================================================
 
-def main():
-    p = argparse.ArgumentParser(
+class _LangArgParser(argparse.ArgumentParser):
+    """语种参数（--source/--target）报错单行化：不输出 usage 与完整 choices 表。"""
+
+    def error(self, message: str):
+        if 'arguments are required' in message:
+            if '--source' in message:
+                self.exit(2, '缺少 --source（源语言代码，必填，例如 zh/en），完整列表见 --help\n')
+            if '--target' in message:
+                self.exit(2, '缺少 --target（目标语言代码，例如 zh/en），完整列表见 --help\n')
+        elif 'invalid choice' in message:
+            value = message.split('invalid choice: ', 1)[1].split(' (choose from', 1)[0].strip()
+            if '--source' in message:
+                self.exit(2, f"无效的 --source 值: {value}（源语言代码，例如 zh/en），完整列表见 --help\n")
+            if '--target' in message:
+                self.exit(2, f"无效的 --target 值: {value}（目标语言代码，例如 zh/en），完整列表见 --help\n")
+        super().error(message)
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    p = _LangArgParser(
         description="批量视频翻译：扫描目录 -> 委托 process_video_pipeline（提取音频 -> 远程翻译 -> 本地合并音轨）"
     )
     p.add_argument("input_dir", help="包含视频文件的根目录，递归扫描所有子目录。")
@@ -400,6 +418,11 @@ def main():
                         '在服务端创建全新任务。用于需要完全重跑的场景。'
                         '批量模式下删除的是根目录下的统一 .vt_task_id 文件。')
 
+    return p
+
+
+def main():
+    p = build_arg_parser()
     args = p.parse_args()
 
     # 解析输入目录

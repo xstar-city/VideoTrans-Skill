@@ -4442,8 +4442,26 @@ def _speech_rate_preference_arg(value: str):
             f"语速偏好必须在 [0.5, 2.0] 区间内（1.0=等速，<1 偏慢，>1 偏快；auto=自动），收到: {pref}")
     return pref
 
-def main():
-    p = argparse.ArgumentParser(description="视频翻译：提取音频 -> 远程翻译 -> 本地视频同步")
+class _LangArgParser(argparse.ArgumentParser):
+    """语种参数（--source/--target）报错单行化：不输出 usage 与完整 choices 表。"""
+
+    def error(self, message: str):
+        if 'arguments are required' in message:
+            if '--source' in message:
+                self.exit(2, '缺少 --source（源语言代码，必填，例如 zh/en），完整列表见 --help\n')
+            if '--target' in message:
+                self.exit(2, '缺少 --target（目标语言代码，例如 zh/en），完整列表见 --help\n')
+        elif 'invalid choice' in message:
+            value = message.split('invalid choice: ', 1)[1].split(' (choose from', 1)[0].strip()
+            if '--source' in message:
+                self.exit(2, f"无效的 --source 值: {value}（源语言代码，例如 zh/en），完整列表见 --help\n")
+            if '--target' in message:
+                self.exit(2, f"无效的 --target 值: {value}（目标语言代码，例如 zh/en），完整列表见 --help\n")
+        super().error(message)
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    p = _LangArgParser(description="视频翻译：提取音频 -> 远程翻译 -> 本地视频同步")
     p.add_argument("inputs", nargs="+", help="本地视频文件路径列表（如 一个或者多个mp4）。")
     p.add_argument('--target', '-t', dest='targets', nargs='+', default=['en'], choices=ALL_TTS_LANGUAGE_CODES, help='要翻译输出的目标语言代码，默认：en（English）')
     p.add_argument('--source', '-s', required=True, choices=ALL_ASR_LANGUAGE_CODES, help='输入音频的源语言代码（必填，例如 en, zh）。源语言路由 ASR 引擎与识别模式，缺失即报错，不设默认值')
@@ -4555,6 +4573,11 @@ def main():
                         '在服务端创建全新任务。用于需要完全重跑的场景。')
 
     
+    return p
+
+
+def main():
+    p = build_arg_parser()
     args = p.parse_args()
 
     # 解析输入路径
