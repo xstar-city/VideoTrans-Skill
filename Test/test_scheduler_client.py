@@ -1166,7 +1166,29 @@ class TestJobSession(_StubServerMixin, unittest.TestCase):
     # ─── 监控链接签发/打开/撤销（A2/A3）─────────────────────
 
     def test_open_panel_link_mints_and_opens_browser(self):
-        """登记成功后签发监控链接 → 打印链接、存 nonce、webbrowser.open(url)。"""
+        """登记成功后签发门户链接 → 打印链接、存 nonce、webbrowser.open(portal_url)。"""
+        _route("POST", "/jobs", 201, {"job_id": "job-1"})
+        _route("POST", "/api/link", 200, {
+            "url": "http://panel.example/link/abc",
+            "portal_url": "http://panel.example/user?t=xyz",
+            "nonce": "nonce-1", "exp": 999})
+        _route("POST", "/allocate", 200, self._alloc())
+        _route("POST", "/release", 200, {"ok": True})
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            session = self._ensure()
+        self.webbrowser_open.assert_called_once_with(
+            "http://panel.example/user?t=xyz")
+        self.assertEqual(session._link_nonce, "nonce-1")
+        self.assertIn(
+            "任务门户链接（本次任务，2 小时时效）: http://panel.example/user?t=xyz",
+            buf.getvalue())
+        link_rec = _recorded("POST", "/api/link")[0]
+        self.assertEqual(link_rec["body"],
+                         {"client_key": "ck-test", "job_id": "job-1"})
+
+    def test_open_panel_link_falls_back_to_url_without_portal(self):
+        """响应缺 portal_url（旧服务端）→ 回退打开 url 字段。"""
         _route("POST", "/jobs", 201, {"job_id": "job-1"})
         _route("POST", "/api/link", 200, {
             "url": "http://panel.example/link/abc",
@@ -1179,11 +1201,6 @@ class TestJobSession(_StubServerMixin, unittest.TestCase):
         self.webbrowser_open.assert_called_once_with(
             "http://panel.example/link/abc")
         self.assertEqual(session._link_nonce, "nonce-1")
-        self.assertIn(
-            "监控链接（本次任务）: http://panel.example/link/abc", buf.getvalue())
-        link_rec = _recorded("POST", "/api/link")[0]
-        self.assertEqual(link_rec["body"],
-                         {"client_key": "ck-test", "job_id": "job-1"})
 
     def test_open_panel_link_mint_failure_prints_note_not_raises(self):
         """mint_link 500 → 不抛、打印说明、不开浏览器、nonce 保持 None。"""

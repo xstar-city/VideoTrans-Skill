@@ -604,14 +604,21 @@ class JobSession:
         return self._worker_url
 
     def open_panel_link(self) -> None:
-        """签发监控临时链接并用系统默认浏览器打开（尽力而为，失败不阻断）。"""
+        """签发门户页链接并用默认浏览器打开（尽力而为，失败不阻断）。
+
+        打开 /user 门户页（本账号任务列表 + GPU 库存，即
+        SchedulerClient.open_job_page / mint_portal_url 的同一入口）：
+        服务端 /api/link 响应自带 portal_url，优先用它。此处不经
+        mint_portal_url 签发而是保留 mint_link——nonce 要留存给
+        _revoke_link 在任务结束时撤销链接（mint_portal_url 不回 nonce）。
+        """
         try:
             resp = self._client.mint_link(
                 get_client_key(), job_id=self._job_id)
-            url = resp.get("url")
+            url = resp.get("portal_url") or resp.get("url")
             if not url:
                 raise SchedulerError("签发临时链接响应缺少 url")
-            print(f"监控链接（本次任务）: {url}")
+            print(f"任务门户链接（本次任务，2 小时时效）: {url}")
             self._link_nonce = resp.get("nonce")
             webbrowser.open(url)
         except Exception:
