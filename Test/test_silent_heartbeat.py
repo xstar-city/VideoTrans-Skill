@@ -14,8 +14,8 @@
   ③ 静默 <60s 不打；
   ④ last_stage 从 `>>>` 行捕获、无 `>>>` 时兜底「远程任务」；
   ⑤ 分钟数取整（≥1）。
-- 看门狗不受影响：真 `RemoteScriptClient.wait` 的活跃度超时只认服务端
-  `raw_total_lines` 增长；on_progress 里频繁打心跳不喂狗、不延命。
+- 看门狗判据：服务端确认任务运行态（status=running）即保活；网络中断或
+  服务端持续不确认运行态才判停。on_progress 里频繁打心跳不参与看门狗判定。
 - video_translate 与 audio_translate 的 helper 行为一致（照抄口径）。
 
 跑法：
@@ -154,21 +154,31 @@ class TestSilentHeartbeat(unittest.TestCase):
 
 
 class TestWatchdogUnaffected(unittest.TestCase):
-    """看门狗语义不受心跳影响：活跃度超时只认服务端 raw_total_lines 增长。"""
+    """看门狗语义：服务端确认任务运行态（status=running）即保活；心跳打印不参与。"""
 
     def _client(self, status_fn) -> RemoteScriptClient:
         c = RemoteScriptClient("http://127.0.0.1:9")
         c.status = status_fn  # 替身：不触网
         return c
 
-    def test_heartbeat_print_does_not_feed_watchdog(self):
-        """raw_total_lines 不增 → 即便 on_progress 频繁打心跳，仍按无输出超时。"""
-        # 恒定原始行数 = 服务端无新输出
-        steady = {
-            "task_id": "t", "status": "running", "return_code": None,
-            "stdout": "", "stderr": "", "total_lines": 3, "raw_total_lines": 20,
-        }
+    def test_running_status_keeps_watchdog_alive(self):
+        """running 状态本身保活：raw_total_lines 不增长也不超时（心跳打满窗口照样正常返回）。"""
+        state = {"n": 0}
+
+        def status_fn(tid, since_line=0):
+            state["n"] += 1
+            n = state["n"]
+            return {
+                "task_id": "t",
+                "status": "done" if n > 30 else "running",
+                "return_code": 0 if n > 30 else None,
+                "stdout": "", "stderr": "",
+                "total_lines": 3,
+                "raw_total_lines": 20,  # 恒定，不增长
+            }
+
         beats = []
+        hb = at._SilentHeartbeat("t", interval=0.02)
 
         def on_progress(info):
             # 与真实现同款：喂给心跳 + 打心跳行（interval 极小以便窗口内触发）
@@ -179,17 +189,25 @@ class TestWatchdogUnaffected(unittest.TestCase):
             if line:
                 beats.append(line)
 
-        hb = at._SilentHeartbeat("t", interval=0.02)
-        client = self._client(lambda tid, since_line=0: dict(steady))
-        with self.assertRaises(TimeoutError):
-            client.wait("t", poll_interval=0.02, timeout=0.3,
-                        on_progress=on_progress)
-        # 心跳确实在窗口内打了不止一次，但看门狗照样按无输出超时 → 心跳不喂狗
+        client = self._client(status_fn)
+        # 30 次轮询 × ~0.02s ≈ 0.6s > 0.2s 名义阈值，但 running 本身保活，未超时
+        info = client.wait("t", poll_interval=0.02, timeout=0.2,
+                           on_progress=on_progress)
+        self.assertEqual(info["status"], "done")
+        # 心跳确实在窗口内打了不止一次，且未导致任何异常
         self.assertGreaterEqual(len(beats), 1,
-                                f"心跳未触发，无法证明其不延命看门狗: {beats}")
-        # on_progress 不得改动 status dict（心跳纯读）
-        self.assertEqual(steady["total_lines"], 3)
-        self.assertEqual(steady["raw_total_lines"], 20)
+                                f"心跳未触发，无法证明其与看门狗解耦: {beats}")
+
+    def test_unknown_status_still_times_out(self):
+        """status 持续 unknown（如磁盘 fallback）且 raw 不增长 → 兜底活跃度超时仍生效。"""
+        steady = {
+            "task_id": "t", "status": "unknown", "return_code": None,
+            "stdout": "", "stderr": "", "total_lines": 3, "raw_total_lines": 20,
+        }
+        client = self._client(lambda tid, since_line=0: dict(steady))
+        with self.assertRaises(TimeoutError) as ctx:
+            client.wait("t", poll_interval=0.02, timeout=0.2)
+        self.assertIn("服务端未确认任务仍在运行", str(ctx.exception))
 
     def test_raw_growth_keeps_watchdog_alive(self):
         """raw_total_lines 持续增长 → 超过名义 timeout 仍不超时（既有语义锁定）。"""

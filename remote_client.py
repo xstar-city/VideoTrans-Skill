@@ -556,9 +556,10 @@ class RemoteScriptClient:
         """
         轮询等待任务完成
 
-        超时策略：活跃度超时（非挂钟超时）。只要服务端持续有新输出，
-        就不会超时；仅当连续 timeout 秒无新输出时才判定超时。
-        这确保长时间任务（如 100+ 段 TTS 翻译）不会被挂钟上限误杀。
+        超时策略：服务端确认任务运行态即视为节点心跳。每次轮询成功且服务端
+        返回 status=running 时刷新活跃时钟，长时间无新输出的任务不会被误杀；
+        仅当服务端持续 timeout 秒未确认任务处于运行态（例如状态持续为
+        unknown）时才判定超时。
 
         网络容错：HTTP 请求出现瞬时网络故障（连接超时、断开、读超时等）时，
         不会立刻终止，而是打印警告并继续重试，直到累计连续失败时间超过
@@ -568,7 +569,7 @@ class RemoteScriptClient:
         参数:
             task_id: 任务 ID
             poll_interval: 轮询间隔（秒）
-            timeout: 最大无输出空闲时间（秒），默认 900s（15 分钟）
+            timeout: 服务端持续未确认任务运行态的最大容忍时长（秒），默认 900s（15 分钟）
             network_retry_seconds: 网络故障最大累计容忍时长（秒），
                                    默认 60s。期间任何一次成功都会清零计数。
             on_progress: 可选回调，每次轮询时调用，参数为 status dict
@@ -577,7 +578,7 @@ class RemoteScriptClient:
             最终的 status dict
 
         异常:
-            TimeoutError: 活跃度超时（长时间无新输出）或网络持续不通
+            TimeoutError: 服务端持续未确认任务运行态超 timeout，或网络持续不通超 network_retry_seconds
             RuntimeError: 任务失败或被取消
             KeyboardInterrupt: 透传给上层（不会被捕获）
         """
@@ -645,6 +646,11 @@ class RemoteScriptClient:
                 last_activity_time = time.time()
                 last_raw_total_lines = raw_total_lines
 
+            # 服务端确认任务处于运行态即视为服务节点心跳：节点 api_server 与
+            # 任务进程均存活（进程退出才会置 done/failed），刷新活跃时钟
+            if info["status"] == "running":
+                last_activity_time = time.time()
+
             if info["status"] in ("done", "failed", "cancelled"):
                 if info["status"] != "done":
                     msg = f"任务 {task_id} 状态: {info['status']}"
@@ -654,11 +660,11 @@ class RemoteScriptClient:
                     raise RuntimeError(msg)
                 return info
 
-            # 活跃度超时：长时间无新输出
+            # 活跃度超时兜底：服务端持续未确认任务运行态（如磁盘 fallback 返回 unknown）
             idle_seconds = time.time() - last_activity_time
             if idle_seconds > timeout:
                 raise TimeoutError(
-                    f"任务 {task_id} 已 {timeout:.0f}s 无新输出 "
+                    f"任务 {task_id} 已 {timeout:.0f}s 服务端未确认任务仍在运行 "
                     f"(状态: {info['status']}, 原始输出行数: {raw_total_lines})"
                 )
 

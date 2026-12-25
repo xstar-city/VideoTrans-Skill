@@ -1253,7 +1253,7 @@ def main():
             heartbeat.feed(stdout)
         last_line = status_info.get("total_lines", last_line)
         # 静默心跳：服务端连续无新输出时的展示层提示。纯本地打印，不参与
-        # wait() 的活跃度看门狗（后者只认服务端 raw_total_lines 增长）。
+        # wait() 看门狗（以服务端运行态确认为准，心跳打印不参与）。
         hb_line = heartbeat.heartbeat_line()
         if hb_line:
             print("\n" + hb_line, flush=True)
